@@ -109,16 +109,22 @@ def collect_market_snapshot(
             frame = primary_fetcher()
         else:
             if fast_primary:
-                try:
-                    frame = _fetch_tencent_primary_snapshot(
-                        cached_reference,
-                        min_rows=min_rows,
-                        public_error=None,
-                    )
-                    captured["primary"] = frame
-                    return frame
-                except Exception as fast_error:
-                    _emit(progress, observed_at, f"腾讯快路径失败，回退公共源: {_neutral_error(str(fast_error))}")
+                # 腾讯快路径先原地重试一次（瞬态失败 ~1s 恢复），避免每次瞬态
+                # 失败都烧 25s 走完 sina→efinance→akshare_em 慢链路。
+                fast_last_error: Exception | None = None
+                for _fast_attempt in range(2):
+                    try:
+                        frame = _fetch_tencent_primary_snapshot(
+                            cached_reference,
+                            min_rows=min_rows,
+                            public_error=None,
+                        )
+                        captured["primary"] = frame
+                        return frame
+                    except Exception as fast_error:
+                        fast_last_error = fast_error
+                        time.sleep(0.5)
+                _emit(progress, observed_at, f"腾讯快路径重试仍失败，回退公共源: {_neutral_error(str(fast_last_error))}")
             try:
                 frame = fetch_snapshot_with_fallback(
                     ["sina", "efinance", "akshare_em"],

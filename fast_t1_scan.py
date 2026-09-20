@@ -279,14 +279,22 @@ def _industry_coverage(frame: pd.DataFrame) -> float:
     return float(frame["industry"].fillna("").astype(str).str.strip().ne("").mean())
 
 
-def ensure_industry(df: pd.DataFrame, data_root: Path) -> tuple[pd.DataFrame, str]:
-    """快照行业字段缺失时，从最近的 run 快照回补（行业归属极少变化）。"""
+def ensure_industry(df: pd.DataFrame, data_root: Path, *, _ref_cache: dict | None = None) -> tuple[pd.DataFrame, str]:
+    """快照行业字段缺失时，从最近的 run 快照回补（行业归属极少变化）。
+
+    _ref_cache: 跨调用共享的 {csv_path: DataFrame} 缓存，供与
+    fill_missing_market_values 复用同一份磁盘读取（4.6MB CSV 读一次约 6s）。
+    """
     if _industry_coverage(df) >= 0.5:
         return df, "快照自带"
+    ref_cache = _ref_cache if _ref_cache is not None else {}
     paths = sorted((data_root / "daily_runs").glob("*/*/market_snapshot.csv"), reverse=True)[:6]
     for path in paths:
         try:
-            ref = pd.read_csv(path, dtype={"code": str})
+            ref = ref_cache.get(path)
+            if ref is None:
+                ref = pd.read_csv(path, dtype={"code": str})
+                ref_cache[path] = ref
         except Exception:
             continue
         if _industry_coverage(ref) < 0.5:
@@ -304,14 +312,18 @@ def ensure_industry(df: pd.DataFrame, data_root: Path) -> tuple[pd.DataFrame, st
 
 
 def fill_missing_market_values(
-    df: pd.DataFrame, data_root: Path, observed_at: datetime
+    df: pd.DataFrame, data_root: Path, observed_at: datetime, *, _ref_cache: dict | None = None
 ) -> tuple[pd.DataFrame, str]:
     """Fill missing market values from a same-round official snapshot.
 
     Tencent fallback quotes omit market value.  A recent official snapshot has
     the share-count evidence needed to scale its market values to the newer live
     price without replacing that live price or timestamp.
+
+    _ref_cache: 跨调用共享的 {csv_path: DataFrame} 缓存，与 ensure_industry
+    复用同一份磁盘读取（4.6MB CSV 读一次约 6s）。
     """
+    ref_cache = _ref_cache if _ref_cache is not None else {}
     result = df.copy()
     result["code"] = result["code"].astype(str).str.zfill(6)
     result["market_value_source"] = np.where(
@@ -324,7 +336,10 @@ def fill_missing_market_values(
     filled_sources: list[str] = []
     for path in paths:
         try:
-            ref = pd.read_csv(path, dtype={"code": str})
+            ref = ref_cache.get(path)
+            if ref is None:
+                ref = pd.read_csv(path, dtype={"code": str})
+                ref_cache[path] = ref
             ref_observed = pd.to_datetime(ref["observed_at"].dropna().iloc[0])
             if ref_observed.tzinfo is None:
                 ref_observed = ref_observed.tz_localize(CN_TZ)
@@ -902,9 +917,10 @@ def main() -> int:
         else ""
     )
     log(f"① 快照就绪：{len(df)} 只 | {snap_source}{bj_info} | {t_snap:.1f}s")
-    df, market_value_source = fill_missing_market_values(df, args.data_root, observed_at)
+    _ref_cache: dict = {}  # 市值/行业回补共享同一份 CSV 读取（省一次 4.6MB 读盘）
+    df, market_value_source = fill_missing_market_values(df, args.data_root, observed_at, _ref_cache=_ref_cache)
     log(f"   市值字段：{market_value_source}")
-    df, ind_source = ensure_industry(df, args.data_root)
+    df, ind_source = ensure_industry(df, args.data_root, _ref_cache=_ref_cache)
     log(f"   行业字段：{ind_source}")
     market_context, industry_context = full_market_context(df)
 

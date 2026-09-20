@@ -335,7 +335,7 @@ def test_main_writes_candidate_union_with_scan_metadata(tmp_path: Path, monkeypa
     if empty_reason == "channels":
         monkeypatch.setattr(fast_t1_scan, "research_channels", lambda row: [])
     monkeypatch.setattr(fast_t1_scan, "get_snapshot", fake_snapshot)
-    monkeypatch.setattr(fast_t1_scan, "ensure_industry", lambda df, data_root: (df, "fixture-industry"))
+    monkeypatch.setattr(fast_t1_scan, "ensure_industry", lambda df, data_root, **_kwargs: (df, "fixture-industry"))
     monkeypatch.setattr(fast_t1_scan, "compute_indicators_parallel", fake_compute_indicators)
     if hasattr(fast_t1_scan, "load_or_compute_indicators"):
         monkeypatch.setattr(
