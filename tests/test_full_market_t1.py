@@ -468,6 +468,111 @@ def test_v6_fresh_candidate_snapshot_is_not_blocked_by_older_static_handoff():
     assert decision["snapshot_age_seconds"] == 60.0
 
 
+def test_v6_future_quote_time_is_reported_as_leading_not_over_120():
+    # 决策10:34:06、报价10:35:00：年龄-53.6秒，原因是时间领先而不是超过120秒。
+    handoff = _handoff([_candidate()], {"600000": _objective(snapshot_overrides={"price": 52})},
+                       market=_market(static_ready=True))
+    candidate_union = {**handoff, "observed_at": "2026-09-03T13:35:00+08:00"}
+
+    decision = build_full_market_decision(candidate_union, handoff,
+        decision_at=datetime(2026, 9, 3, 13, 34, 6, tzinfo=TZ_SHANGHAI))
+
+    assert decision["execution_status"] == "stale_snapshot"
+    assert decision["snapshot_age_seconds"] == -54.0
+    issues = decision["snapshot_time_issues"]
+    assert issues["quote_time_in_future"][0]["age_seconds"] == -54.0
+    assert issues["quote_stale"] == []
+    assert "quote_time_in_future" in decision["audit_rows"][0]["reason_codes"]
+    assert "quote_stale" not in decision["audit_rows"][0]["reason_codes"]
+
+
+def test_v6_stale_quote_keeps_distinct_reason_code():
+    handoff = _handoff([_candidate()], {"600000": _objective(snapshot_overrides={"price": 52})},
+                       market=_market(static_ready=True))
+    candidate_union = {**handoff, "observed_at": "2026-09-03T13:30:00+08:00"}
+
+    decision = build_full_market_decision(candidate_union, handoff,
+        decision_at=datetime(2026, 9, 3, 14, 0, tzinfo=TZ_SHANGHAI))
+
+    assert decision["execution_status"] == "stale_snapshot"
+    issues = decision["snapshot_time_issues"]
+    assert issues["quote_stale"][0]["age_seconds"] == 1800.0
+    assert issues["quote_time_in_future"] == []
+    assert "quote_stale" in decision["audit_rows"][0]["reason_codes"]
+
+
+def test_v6_stale_per_stock_quote_is_not_buyable_despite_fresh_top_level():
+    # 顶层13:45:00新鲜，但该股刷新价时间是13:42:00（180秒前）：
+    # 该股必须被逐股门禁拒绝，顶层最新时间不能为它背书。
+    candidate = _candidate(
+        price=52.0,
+        price_source="candidate_minutes_last_close",
+        price_observed_at="2026-09-03T13:42:00+08:00",
+    )
+    handoff = _handoff([candidate], {"600000": _objective(snapshot_overrides={"price": 52})},
+                       market=_market(static_ready=True))
+    candidate_union = {**handoff, "observed_at": "2026-09-03T13:45:00+08:00"}
+
+    decision = build_full_market_decision(candidate_union, handoff,
+        decision_at=datetime(2026, 9, 3, 13, 45, 0, tzinfo=TZ_SHANGHAI))
+
+    row = decision["audit_rows"][0]
+    assert "quote_stale" in row["reason_codes"]
+    assert row["buyable"] is False
+    assert decision["only_choose_one"] is None
+    assert decision["executable"] == []
+
+
+def test_v6_missing_per_stock_quote_time_is_not_buyable():
+    candidate = _candidate(
+        price=52.0,
+        price_source="candidate_minutes_last_close",
+    )
+    handoff = _handoff([candidate], {"600000": _objective(snapshot_overrides={"price": 52})},
+                       market=_market(static_ready=True))
+    candidate_union = {**handoff, "observed_at": "2026-09-03T13:45:00+08:00"}
+
+    decision = build_full_market_decision(candidate_union, handoff,
+        decision_at=datetime(2026, 9, 3, 13, 45, 0, tzinfo=TZ_SHANGHAI))
+
+    row = decision["audit_rows"][0]
+    assert "quote_time_missing" in row["reason_codes"]
+    assert row["buyable"] is False
+    assert decision["only_choose_one"] is None
+
+
+def test_v6_future_per_stock_quote_time_is_not_buyable():
+    candidate = _candidate(
+        price=52.0,
+        price_source="candidate_minutes_last_close",
+        price_observed_at="2026-09-03T13:50:00+08:00",
+    )
+    handoff = _handoff([candidate], {"600000": _objective(snapshot_overrides={"price": 52})},
+                       market=_market(static_ready=True))
+    candidate_union = {**handoff, "observed_at": "2026-09-03T13:45:00+08:00"}
+
+    decision = build_full_market_decision(candidate_union, handoff,
+        decision_at=datetime(2026, 9, 3, 13, 45, 0, tzinfo=TZ_SHANGHAI))
+
+    row = decision["audit_rows"][0]
+    assert "quote_time_in_future" in row["reason_codes"]
+    assert row["buyable"] is False
+    assert decision["only_choose_one"] is None
+
+
+@pytest.mark.parametrize(("age", "stale"), [(119, False), (120, False), (121, True),
+                                            (-29, False), (-30, False), (-31, True)])
+def test_v6_quote_age_boundaries_unchanged(age, stale):
+    handoff = _handoff([_candidate()], {"600000": _objective(snapshot_overrides={"price": 52})},
+                       market=_market(static_ready=True))
+    candidate_union = {**handoff, "observed_at": "2026-09-03T13:40:00+08:00"}
+    decision_at = datetime(2026, 9, 3, 13, 40, tzinfo=TZ_SHANGHAI) + timedelta(seconds=age)
+
+    decision = build_full_market_decision(candidate_union, handoff, decision_at=decision_at)
+
+    assert (decision["execution_status"] == "stale_snapshot") is stale
+
+
 @pytest.mark.parametrize("failed", [False, True])
 def test_v6_t_minus_one_staleness_only_allows_research_not_execution(tmp_path, failed):
     paths = _write_full_market_inputs(tmp_path, candidates=[_candidate(is_untradable=True)],

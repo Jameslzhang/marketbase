@@ -38,7 +38,7 @@ def test_pipeline_publishes_success_or_failure_body(tmp_path, monkeypatch, failu
     result = pipeline.run_pipeline(tmp_path / "run", report, data_root=tmp_path / "daily_runs")
     assert report.exists()
     assert "执行首选" in report.read_text(encoding="utf-8")
-    assert result["delivery_status"] == "pending"
+    assert result["delivery_status"] == ("body_published" if failure is None else "pending")
     assert result["status"] == ("report_ready" if failure is None else "pipeline_error")
     if failure in ["collection", "scan", "decision"]:
         assert calls[-1] == failure
@@ -196,6 +196,25 @@ def test_candidate_minute_refresh_replaces_scan_price_before_decision(tmp_path):
     assert outcome["updated_codes"] == ["603083", "603306"]
 
 
+def test_candidate_minute_refresh_localizes_naive_exchange_timestamps(tmp_path):
+    candidate_path = tmp_path / "candidates.json"
+    candidate_path.write_text(json.dumps({
+        "trade_date": "2026-09-21",
+        "observed_at": "2026-09-21T10:22:14+08:00",
+        "candidates": [{"code": "603083", "price": 226.0}],
+    }), encoding="utf-8")
+    minute_path = tmp_path / "candidate_minutes.parquet"
+    pd.DataFrame([{
+        "code": "603083", "timestamp": "2026-09-21 10:25:00", "close": 233.1,
+    }]).to_parquet(minute_path, index=False)
+
+    pipeline._refresh_candidate_prices(candidate_path, minute_path)
+
+    payload = json.loads(candidate_path.read_text(encoding="utf-8"))
+    assert payload["observed_at"] == "2026-09-21T10:25:00+08:00"
+    assert payload["candidates"][0]["price_observed_at"] == "2026-09-21T10:25:00+08:00"
+
+
 def test_candidate_minute_refresh_fails_closed_when_no_usable_close(tmp_path):
     candidate_path = tmp_path / "candidates.json"
     candidate_path.write_text(json.dumps({
@@ -214,6 +233,130 @@ def test_candidate_minute_refresh_fails_closed_when_no_usable_close(tmp_path):
     assert payload["candidates"][0]["price"] == 226.0
     assert outcome["updated_codes"] == []
     assert outcome["missing_codes"] == ["603083"]
+
+
+def test_refresh_skips_unfinished_future_bar_and_reports_per_stock(tmp_path):
+    # 决策10:34:06，未解释的分钟标签10:35领先决策：不能作为有效执行报价。
+    decision_at = datetime.fromisoformat("2026-09-22T10:34:06+08:00")
+    candidate_path = tmp_path / "candidates.json"
+    candidate_path.write_text(json.dumps({
+        "trade_date": "2026-09-22",
+        "observed_at": "2026-09-22T10:30:00+08:00",
+        "candidates": [{"code": "600345", "price": 55.0}],
+    }), encoding="utf-8")
+    minute_path = tmp_path / "candidate_minutes.parquet"
+    pd.DataFrame([
+        {"code": "600345", "timestamp": "2026-09-22T10:33:00+08:00", "close": 55.76},
+        {"code": "600345", "timestamp": "2026-09-22T10:35:00+08:00", "close": 55.86},
+    ]).to_parquet(minute_path, index=False)
+
+    outcome = pipeline._refresh_candidate_prices(
+        candidate_path, minute_path, decision_at=decision_at)
+
+    payload = json.loads(candidate_path.read_text(encoding="utf-8"))
+    row = payload["candidates"][0]
+    assert row["price"] == 55.76
+    assert row["price_observed_at"] == "2026-09-22T10:33:00+08:00"
+    assert payload["observed_at"] == "2026-09-22T10:33:00+08:00"
+    assert outcome["updated_codes"] == ["600345"]
+    assert outcome["future_bar_codes"] == []
+
+
+def test_refresh_excludes_same_minute_label_before_interval_closes(tmp_path):
+    # 标签是区间起点：10:34区间到10:35才结束，10:34:06决策时10:34标签是未完成分钟。
+    decision_at = datetime.fromisoformat("2026-09-22T10:34:06.409015+08:00")
+    candidate_path = tmp_path / "candidates.json"
+    candidate_path.write_text(json.dumps({
+        "trade_date": "2026-09-22",
+        "observed_at": "2026-09-22T10:30:00+08:00",
+        "candidates": [{"code": "600345", "price": 55.0}],
+    }), encoding="utf-8")
+    minute_path = tmp_path / "candidate_minutes.parquet"
+    pd.DataFrame([
+        {"code": "600345", "timestamp": "2026-09-22T10:33:00+08:00", "close": 55.76},
+        {"code": "600345", "timestamp": "2026-09-22T10:34:00+08:00", "close": 55.87},
+        {"code": "600345", "timestamp": "2026-09-22T10:35:00+08:00", "close": 55.86},
+    ]).to_parquet(minute_path, index=False)
+
+    outcome = pipeline._refresh_candidate_prices(
+        candidate_path, minute_path, decision_at=decision_at)
+
+    payload = json.loads(candidate_path.read_text(encoding="utf-8"))
+    assert payload["candidates"][0]["price"] == 55.76
+    assert outcome["updated_codes"] == ["600345"]
+
+
+def test_refresh_adopts_label_exactly_when_interval_closes(tmp_path):
+    # 恰好整分钟边界：10:35:00整点时10:34区间已结束，可采用10:34标签。
+    decision_at = datetime.fromisoformat("2026-09-22T10:35:00+08:00")
+    candidate_path = tmp_path / "candidates.json"
+    candidate_path.write_text(json.dumps({
+        "trade_date": "2026-09-22",
+        "observed_at": "2026-09-22T10:30:00+08:00",
+        "candidates": [{"code": "600345", "price": 55.0}],
+    }), encoding="utf-8")
+    minute_path = tmp_path / "candidate_minutes.parquet"
+    pd.DataFrame([
+        {"code": "600345", "timestamp": "2026-09-22T10:34:00+08:00", "close": 55.87},
+    ]).to_parquet(minute_path, index=False)
+
+    outcome = pipeline._refresh_candidate_prices(
+        candidate_path, minute_path, decision_at=decision_at)
+
+    payload = json.loads(candidate_path.read_text(encoding="utf-8"))
+    assert payload["candidates"][0]["price"] == 55.87
+
+
+def test_refresh_reports_future_only_bars_as_missing_not_future_when_no_completed(tmp_path):
+    decision_at = datetime.fromisoformat("2026-09-22T10:34:06+08:00")
+    candidate_path = tmp_path / "candidates.json"
+    candidate_path.write_text(json.dumps({
+        "trade_date": "2026-09-22",
+        "observed_at": "2026-09-22T10:30:00+08:00",
+        "candidates": [{"code": "600345", "price": 55.0}],
+    }), encoding="utf-8")
+    minute_path = tmp_path / "candidate_minutes.parquet"
+    pd.DataFrame([
+        {"code": "600345", "timestamp": "2026-09-22T10:35:00+08:00", "close": 55.86},
+    ]).to_parquet(minute_path, index=False)
+
+    outcome = pipeline._refresh_candidate_prices(
+        candidate_path, minute_path, decision_at=decision_at)
+
+    payload = json.loads(candidate_path.read_text(encoding="utf-8"))
+    assert payload["candidates"][0]["price"] == 55.0
+    assert outcome["updated_codes"] == []
+    assert outcome["missing_codes"] == ["600345"]
+    assert outcome["future_bar_codes"] == ["600345"]
+
+
+def test_refresh_per_stock_time_does_not_mask_across_codes(tmp_path):
+    # A股最新完成bar新（10:33区间已结束），B股bar旧（10:31）：B股逐股时间门禁在
+    # 决策层拒绝，刷新层如实保留两股各自的bar时间，互不掩盖。
+    decision_at = datetime.fromisoformat("2026-09-22T10:34:06+08:00")
+    candidate_path = tmp_path / "candidates.json"
+    candidate_path.write_text(json.dumps({
+        "trade_date": "2026-09-22",
+        "observed_at": "2026-09-22T10:30:00+08:00",
+        "candidates": [{"code": "600001", "price": 10.0}, {"code": "600002", "price": 20.0}],
+    }), encoding="utf-8")
+    minute_path = tmp_path / "candidate_minutes.parquet"
+    pd.DataFrame([
+        {"code": "600001", "timestamp": "2026-09-22T10:33:00+08:00", "close": 10.5},
+        {"code": "600002", "timestamp": "2026-09-22T10:31:00+08:00", "close": 20.5},
+    ]).to_parquet(minute_path, index=False)
+
+    outcome = pipeline._refresh_candidate_prices(
+        candidate_path, minute_path, decision_at=decision_at)
+
+    payload = json.loads(candidate_path.read_text(encoding="utf-8"))
+    rows = {row["code"]: row for row in payload["candidates"]}
+    assert rows["600001"]["price"] == 10.5
+    assert rows["600002"]["price"] == 20.5
+    assert outcome["updated_codes"] == ["600001", "600002"]
+    per_stock = {item["code"]: item for item in outcome["per_stock"]}
+    assert per_stock["600001"]["price_observed_at"] == "2026-09-22T10:33:00+08:00"
+    assert per_stock["600002"]["price_observed_at"] == "2026-09-22T10:31:00+08:00"
 
 
 def test_0945_pipeline_is_a_full_scan_and_persists_first_plan(tmp_path, monkeypatch):
@@ -324,3 +467,54 @@ def test_1345_pipeline_reviews_exact_same_day_1130_plan_even_when_removed_from_t
     assert review["rank_change"] == "跌出前三"
     assert review["plan_id"] == "2026-09-16-1130-600001-v1"
     assert decision["prior_plan_source"] == str(prior / "plan.json")
+
+
+def test_1530_review_uses_same_day_saved_minutes_for_frozen_plans(tmp_path, monkeypatch):
+    # 收盘轮无本轮分钟（intraday_minutes_path=null），但同日此前各轮已保存
+    # 候选分钟：复核必须接入这些真实记录，而不是一律"证据不足"。
+    data_root = tmp_path / "daily_runs"
+    day = data_root / "scheduled" / "2026-09-16"
+    prior = day / "1130_prior"
+    prior.mkdir(parents=True)
+    frozen = {
+        "schema_version": "1.0", "trade_date": "2026-09-16", "slot": "1130",
+        "first_published_at": "2026-09-16T11:40:00+08:00", "plan_status": "ready",
+        "plans": [{
+            "plan_id": "2026-09-16-1130-600001-v1", "version": 1,
+            "slot": "1130", "code": "600001", "name": "旧首选", "rank": 1,
+            "first_published_at": "2026-09-16T11:40:00+08:00",
+            "buy_zone": {"low": 9.8, "high": 10.2},
+            "confirmation_price": 10.25, "no_chase_price": 10.8,
+            "protection_price": 9.5, "valid_until": "2026-09-16T23:59:00+08:00",
+            "opportunity_score": 80.0, "execution_score": None,
+        }],
+    }
+    (prior / "plan.json").write_text(json.dumps(frozen), encoding="utf-8")
+    # 同日0945轮保存过该股分钟（含发布后区间：12:00跌破保护位）。
+    prior_minutes = day / "0945_minutes_only"
+    prior_minutes.mkdir(parents=True)
+    pd.DataFrame([
+        {"code": "600001", "timestamp": "2026-09-16T11:39:00+08:00",
+         "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.0, "volume": 100.0, "amount": 1000.0},
+        {"code": "600001", "timestamp": "2026-09-16T12:00:00+08:00",
+         "open": 9.6, "high": 9.7, "low": 9.4, "close": 9.5, "volume": 100.0, "amount": 1000.0},
+    ]).to_parquet(prior_minutes / "candidate_intraday_minutes.parquet", index=False)
+    current_decision = _decision("600002", price=20.0)
+    current_decision["audit_rows"].append({
+        "code": "600001", "name": "旧首选", "price": 9.6,
+        "opportunity_score": 70.0, "execution_score": 60.0, "buyable": False,
+    })
+    _stub_pipeline(monkeypatch, tmp_path, current_decision)
+    run = day / "1530_current"
+
+    pipeline.run_pipeline(run, tmp_path / "report.md", data_root=data_root, slot="1530")
+
+    decision = json.loads((run / "decision.json").read_text(encoding="utf-8"))
+    review = decision["prior_plan_reviews"][0]
+    assert review["code"] == "600001"
+    assert review["review_status"] != "证据不足"
+    assert review["protection_breached_at"] == "2026-09-16T12:00:00+08:00"
+    assert decision["prior_plan_minute_sources"] == [
+        str(prior_minutes / "candidate_intraday_minutes.parquet")]
+    body = (run / "decision_结果正文.md").read_text(encoding="utf-8")
+    assert "2026-09-16-1130-600001-v1" in body

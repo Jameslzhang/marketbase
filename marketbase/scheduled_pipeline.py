@@ -6,12 +6,17 @@ from datetime import datetime, time
 import json
 from pathlib import Path
 import sys
+from typing import Mapping
 
 import pandas as pd
 
 from marketbase.scheduled_workflow import CN, ROOT, _save, preflight, run_stage
 from marketbase.intraday_collector import collect_intraday_minutes
-from marketbase.plan_lifecycle import freeze_plan_bundle, review_frozen_plans
+from marketbase.plan_lifecycle import (
+    _minute_timestamps_utc,  # pyright: ignore[reportPrivateUsage]
+    freeze_plan_bundle,
+    review_frozen_plans,
+)
 
 
 def _find_prior_plans(
@@ -76,6 +81,106 @@ def _load_minutes(handoff: dict) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+def _load_same_day_review_minutes(
+    data_root: Path, trade_date: str, *, before_run: Path, current_minutes: pd.DataFrame,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Locate same-day saved candidate minutes for frozen-plan review.
+
+    1530等收盘轮不再采集分钟，但历史计划复核需要首次发布时间之后的真实分钟。
+    同日此前各轮已保存的 candidate_intraday_minutes.parquet 就是可核验证据；
+    证据范围截断仍由 review_frozen_plans 按首次发布时间完成，此处只做合并。
+    """
+    frames: list[pd.DataFrame] = []
+    sources: list[str] = []
+    if not current_minutes.empty:
+        frames.append(current_minutes)
+    day_dir = data_root / "scheduled" / trade_date
+    if day_dir.is_dir():
+        for path in sorted(day_dir.iterdir()):
+            if not path.is_dir() or path == before_run:
+                continue
+            minute_path = path / "candidate_intraday_minutes.parquet"
+            if not minute_path.is_file():
+                continue
+            try:
+                frame = pd.read_parquet(minute_path)
+            except (OSError, ValueError, ImportError):
+                continue
+            if frame.empty:
+                continue
+            frames.append(frame)
+            sources.append(str(minute_path))
+    if not frames:
+        return pd.DataFrame(), sources
+    combined = pd.concat(frames, ignore_index=True)
+    combined = combined.sort_values(["code", "timestamp"]).drop_duplicates(
+        subset=["code", "timestamp"], keep="last"
+    ).reset_index(drop=True)
+    return combined, sources
+
+
+def _backfill_review_minutes(
+    review_minutes: pd.DataFrame, prior_bundles: list[dict], *,
+    reviewed_at: datetime, run_dir: Path,
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """Boundedly backfill missing post-publication minutes for reviewed plans.
+
+    复验要求：合并已有分钟后逐股检查首次发布时间后的覆盖；缺口对象有界补采
+    （腾讯分钟接口返回当日全序列，收盘后仍可取），仍失败时如实保留证据不足。
+    """
+    needed: list[str] = []
+    for bundle in prior_bundles:
+        for plan in bundle.get("plans", []):
+            if not isinstance(plan, Mapping):
+                continue
+            code = str(plan.get("code", "")).zfill(6)
+            if code in needed:
+                continue
+            published_text = plan.get("first_published_at")
+            if not isinstance(published_text, str):
+                continue
+            try:
+                published = pd.Timestamp(datetime.fromisoformat(published_text)).tz_convert("UTC")
+            except (ValueError, TypeError):
+                continue
+            frame = review_minutes
+            if frame.empty or "code" not in frame:
+                has_post = False
+            else:
+                stamps = _minute_timestamps_utc(frame.loc[frame["code"].astype(str).str.zfill(6) == code, "timestamp"])
+                has_post = bool((stamps > published).any())
+            if not has_post:
+                needed.append(code)
+    audit: dict[str, object] = {"requested_codes": needed, "collected_codes": [], "failed": {}}
+    if not needed:
+        return review_minutes, audit
+    trade_date = reviewed_at.astimezone(CN).date().isoformat()
+    minute_path = run_dir / "review_backfill_minutes.parquet"
+    try:
+        backfill_audit = collect_intraday_minutes(
+            needed, minute_path, target_date=trade_date, start_time="09:30",
+            batch_size=len(needed), batch_interval=0.0, max_workers=min(8, len(needed)),
+            resume=False, observed_at=reviewed_at, session_phase="review_backfill",
+        )
+        if minute_path.is_file() and backfill_audit.get("codes_with_data"):
+            extra = pd.read_parquet(minute_path)
+            frames = [review_minutes, extra] if not review_minutes.empty else [extra]
+            combined = pd.concat(frames, ignore_index=True)
+            combined = combined.sort_values(["code", "timestamp"]).drop_duplicates(
+                subset=["code", "timestamp"], keep="last"
+            ).reset_index(drop=True)
+            audit["collected_codes"] = sorted(
+                set(needed) & set(extra["code"].astype(str).str.zfill(6)))
+            audit["status"] = "collected"
+            return combined, audit
+        audit["status"] = "empty"
+        return review_minutes, audit
+    except Exception as exc:  # noqa: BLE001 - review evidence must not break the round
+        audit["status"] = "failed"
+        audit["error"] = str(exc)
+        return review_minutes, audit
+
+
 def _candidate_codes(candidate_path: Path, *, limit: int = 12) -> list[str]:
     """Keep minute requests bounded and limited to the already-selected leaders."""
     payload = json.loads(candidate_path.read_text(encoding="utf-8"))
@@ -91,12 +196,19 @@ def _candidate_codes(candidate_path: Path, *, limit: int = 12) -> list[str]:
     return codes
 
 
-def _refresh_candidate_prices(candidate_path: Path, minute_path: Path) -> dict[str, object]:
+def _refresh_candidate_prices(
+    candidate_path: Path, minute_path: Path, *, decision_at: datetime | None = None,
+) -> dict[str, object]:
     """Replace scan-time candidate prices with the newest collected minute close.
 
     The scan discovers candidates.  Execution must use the later candidate-only
     collection, otherwise a stock can leave its buy zone while the pipeline is
     still preparing the report.
+
+    实测（2026-09-22，600345）：腾讯分钟标签是区间起点且实时更新，标签 N 的
+    close 在 N+1 分钟开始前持续变化。区间结束条件为下一分钟开始
+    （timestamp + 1min <= 决策时刻），只有结束的bar才能作为执行报价。
+    逐股过滤：一只股的新鲜报价不为其他股票背书。
     """
     payload = json.loads(candidate_path.read_text(encoding="utf-8"))
     rows = payload.get("candidates", [])
@@ -114,40 +226,64 @@ def _refresh_candidate_prices(candidate_path: Path, minute_path: Path) -> dict[s
     working = minutes.loc[:, ["code", "timestamp", "close"]].copy()
     working["code"] = working["code"].astype(str).str.replace(r"\.0$", "", regex=True).str.zfill(6)
     working["timestamp"] = pd.to_datetime(working["timestamp"], errors="coerce")
+    if working["timestamp"].dt.tz is None:
+        # 源约定为北京时间（腾讯分钟标签），本地化到CN，不依赖机器默认时区。
+        working["timestamp"] = working["timestamp"].dt.tz_localize(CN)
+    else:
+        working["timestamp"] = working["timestamp"].dt.tz_convert(CN)
     working["close"] = pd.to_numeric(working["close"], errors="coerce")
     working = working.dropna(subset=["timestamp", "close"])
     working = working[working["close"].gt(0)].sort_values("timestamp")
-    latest = {
-        str(row.code): row
-        for row in working.groupby("code", sort=False).tail(1).itertuples(index=False)
-    }
+    if decision_at is not None:
+        # 腾讯标签是区间起点且实时更新：区间结束条件是下一分钟开始。
+        # timestamp+1min <= 决策时刻 才是已收盘bar；不依赖未核实的标签语义猜测。
+        working = working[
+            working["timestamp"] + pd.Timedelta(minutes=1)
+            <= pd.Timestamp(decision_at).tz_convert(CN)
+        ]
 
     updated: list[str] = []
     missing: list[str] = []
-    observed: list[pd.Timestamp] = []
+    future_codes: list[str] = []
+    per_stock: list[dict[str, object]] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         code = str(row.get("code", "")).strip().zfill(6)
-        minute = latest.get(code)
-        if minute is None:
+        stock_minutes = working[working["code"] == code] if not working.empty else working
+        if stock_minutes.empty:
+            if decision_at is not None and not minutes[
+                minutes["code"].astype(str).str.zfill(6) == code
+            ].empty:
+                future_codes.append(code)
             missing.append(code)
+            per_stock.append({"code": code, "status": "no_completed_bar"})
             continue
+        latest = stock_minutes.iloc[-1]
+        stamp = pd.Timestamp(latest["timestamp"])
         row.setdefault("scan_price", row.get("price"))
-        row["price"] = round(float(minute.close), 4)
+        row["price"] = round(float(latest["close"]), 4)
         row["price_source"] = "candidate_minutes_last_close"
-        stamp = pd.Timestamp(minute.timestamp)
         row["price_observed_at"] = stamp.isoformat()
-        observed.append(stamp)
         updated.append(code)
+        per_stock.append({
+            "code": code, "price": row["price"], "price_observed_at": stamp.isoformat(),
+            "source": "candidate_minutes_last_close",
+        })
 
-    if observed:
+    if updated:
         payload["scan_observed_at"] = payload.get("observed_at")
-        payload["observed_at"] = max(observed).isoformat()
+        refreshed_stamp = max(
+            pd.Timestamp(row["price_observed_at"]) for row in rows
+            if isinstance(row, dict) and row.get("price_observed_at")
+        )
+        payload["observed_at"] = refreshed_stamp.isoformat()
     payload["execution_price_refresh"] = {
         "status": "refreshed" if updated else "no_usable_prices",
         "updated_codes": updated,
         "missing_codes": missing,
+        "future_bar_codes": future_codes,
+        "per_stock": per_stock,
         "source": str(minute_path.resolve()),
     }
     _save(candidate_path, payload)
@@ -166,18 +302,20 @@ def _collect_candidate_minutes(
     local_now = now.astimezone(CN)
     if not time(9, 30) <= local_now.time() < time(15, 0):
         return {"status": "not_requested", "reason": "outside_trading_session"}
-    if time(11, 30) <= local_now.time() < time(13, 0):
-        return {"status": "not_requested", "reason": "lunch_break"}
     codes = _candidate_codes(candidate_path)
     if not codes:
         return {"status": "not_requested", "reason": "no_screened_candidates"}
 
-    start_time = "09:30" if local_now.time() < time(13, 0) else "13:00"
+    lunch_retrieve = time(11, 30) <= local_now.time() < time(13, 0)
+    # 午休允许补取上午已完成的真实分钟；截止时间由分钟自带时间戳保留，
+    # 不制造午休bar，也不把11:30报价改写成当前时间。
+    start_time = "09:30" if lunch_retrieve or local_now.time() < time(13, 0) else "13:00"
     minute_path = run_dir / "candidate_intraday_minutes.parquet"
     audit = collect_intraday_minutes(
         codes, minute_path, target_date=local_now.date().isoformat(), start_time=start_time,
         batch_size=len(codes), batch_interval=0.0, max_workers=min(8, len(codes)),
-        resume=False, observed_at=local_now, session_phase="candidate_only",
+        resume=False, observed_at=local_now,
+        session_phase="lunch_morning_retrieve" if lunch_retrieve else "candidate_only",
     )
     audit = {**audit, "scope": "screened_candidates", "requested_codes": codes}
     _save(run_dir / "candidate_minutes_audit.json", audit)
@@ -204,7 +342,9 @@ def _collect_candidate_minutes(
     handoff["data_audit_path"] = str(revised_audit.resolve())
     handoff["minute_evidence_scope"] = "screened_candidates"
     _save(handoff_path, handoff)
-    price_refresh = _refresh_candidate_prices(candidate_path, minute_path)
+    price_refresh = _refresh_candidate_prices(
+        candidate_path, minute_path, decision_at=datetime.now(CN)
+    )
     return {
         **audit,
         "status": "collected",
@@ -289,6 +429,8 @@ def run_pipeline(run_dir: Path, report_path: Path, *, data_root: Path | None = N
         if effective_slot in {"0945", "1015", "1130", "1345", "1430", "1530"}:
             from local_workflow import format_decision_result
 
+            # 候选分钟阶段结果随决策一起进入正文，阶段失败或未请求不可静默消失。
+            decision["candidate_minutes"] = result["steps"].get("candidate_minutes")
             published_at = datetime.now(CN)
             plan_bundle = freeze_plan_bundle(
                 decision, slot=effective_slot, published_at=published_at, source_path=decision_path
@@ -314,18 +456,35 @@ def run_pipeline(run_dir: Path, report_path: Path, *, data_root: Path | None = N
                 )
                 if prior_paths:
                     prior_bundles = [json.loads(path.read_text(encoding="utf-8")) for path in prior_paths]
+                    # 历史复核分钟证据：本轮handoff分钟之外，合并同日此前各轮已保存的
+                    # 候选分钟文件；不覆盖current_minutes，只补充收盘轮缺失的证据。
+                    review_minutes, minute_sources = _load_same_day_review_minutes(
+                        data_root, trade_date, before_run=run_dir,
+                        current_minutes=_load_minutes(fixed),
+                    )
+                    # 逐股检查发布后覆盖；缺口对象有界补采，仍失败如实证据不足。
+                    review_minutes, backfill_audit = _backfill_review_minutes(
+                        review_minutes, prior_bundles, reviewed_at=published_at, run_dir=run_dir,
+                    )
+                    if backfill_audit.get("collected_codes"):
+                        minute_sources = [*minute_sources, str((run_dir / "review_backfill_minutes.parquet").resolve())]
                     reviews = [
                         review
                         for bundle in prior_bundles
                         for review in review_frozen_plans(
-                            bundle, decision, _load_minutes(fixed), reviewed_at=published_at
+                            bundle, decision, review_minutes, reviewed_at=published_at
                         )
                     ]
+                    # 找到计划文件但内部无冻结对象时，明确无对象可复核，
+                    # 不能与逐只复核完成混为同一个 reviewed 状态。
+                    has_frozen = any(bundle.get("plans") for bundle in prior_bundles)
                     decision["prior_plan_source"] = str(prior_paths[0])
                     decision["prior_plan_sources"] = [str(path) for path in prior_paths]
                     decision["prior_plan_slot"] = prior_bundles[0].get("slot")
-                    decision["prior_plan_review_status"] = "reviewed"
+                    decision["prior_plan_review_status"] = "reviewed" if has_frozen else "reviewed_empty"
                     decision["prior_plan_reviews"] = reviews
+                    decision["prior_plan_minute_sources"] = minute_sources
+                    decision["prior_plan_minute_backfill"] = backfill_audit
                 else:
                     decision["prior_plan_source"] = None
                     decision["prior_plan_sources"] = []
@@ -363,8 +522,14 @@ def run_pipeline(run_dir: Path, report_path: Path, *, data_root: Path | None = N
         result["report_status"] = "written"
     except OSError as exc:
         result.update(report_status="failed", report_error=str(exc))
+    # 正文成功写出并已通过stdout完整发布时记录交付回执；
+    # 两者任一缺失时保持pending，不把文件生成当作用户已收到正文。
     _save(run_dir / "result.json", result)
     print("结果正文开始\n" + body + "\n结果正文结束")
+    if result.get("report_status") == "written" and result.get("status") in {"report_ready", "non_trading_day"}:
+        result["delivery_status"] = "body_published"
+        result["delivered_at"] = datetime.now(CN).isoformat()
+        _save(run_dir / "result.json", result)
     return result
 
 

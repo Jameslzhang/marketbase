@@ -26,6 +26,18 @@ from marketbase.shared_utils import (
 )
 
 _SCHEMA_VERSION = 1
+# 断点独立于日线缓存条目升版：新增 settled_date 字段后，旧断点因schema不符被整体废弃。
+_CHECKPOINT_SCHEMA_VERSION = 2
+_CHECKPOINT_FIELDS = {
+    "schema_version",
+    "trading_date",
+    "settled_date",
+    "requested_lookback",
+    "total_codes",
+    "completed_codes",
+    "failed_codes",
+    "updated_at",
+}
 _DAILY_COLUMNS = ("date", "open", "high", "low", "close", "volume", "amount")
 _MIN_INDICATOR_ROWS = 50  # 指标计算所需最少历史行数
 _MARKET_CLOSE_HOUR = 15  # A 股收盘时间 15:00 北京时间
@@ -171,6 +183,7 @@ def collect_daily_universe(
     state = _load_checkpoint(
         checkpoint,
         trading_date=trading_date,
+        settled_date=settled_date,
         lookback=lookback,
         codes=normalized_codes,
     )
@@ -234,6 +247,7 @@ def collect_daily_universe(
                 checkpoint,
                 _checkpoint_payload(
                     trading_date=trading_date,
+                    settled_date=settled_date,
                     lookback=lookback,
                     codes=normalized_codes,
                     completed_codes=cc,
@@ -418,7 +432,12 @@ def collect_daily_universe(
     completed_after_last_checkpoint = 0
     completed_after_last_log = 0
 
-    done_set = set(completed_codes)  # only skip successfully completed codes; retry failures
+    # 断点现在与settled_date绑定（见_load_checkpoint）：同settled日的断点中
+    # “已完成”的股票仍需缓存可读才允许跳过；损坏或缺失的对象重新进入采集。
+    def _cache_readable(code: str) -> bool:
+        return _read_existing_cache(cache_dir / f"{code}.json", code) is not None
+
+    done_set = {code for code in completed_codes if _cache_readable(code)}
 
     # --- audit checkpoint-skipped codes so short_history, indicators, etc. stay accurate ---
     def _audit_skipped(code: str) -> None:
@@ -771,7 +790,9 @@ def _normalize_source_errors(value: object) -> list[str]:
     return [str(item) for item in value] if isinstance(value, (list, tuple)) else []
 
 
-def _load_checkpoint(path: Path, *, trading_date: str, lookback: int, codes: list[str]) -> dict[str, list[str]]:
+def _load_checkpoint(
+    path: Path, *, trading_date: str, settled_date: str, lookback: int, codes: list[str],
+) -> dict[str, list[str]]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -780,17 +801,13 @@ def _load_checkpoint(path: Path, *, trading_date: str, lookback: int, codes: lis
         return {"completed_codes": [], "failed_codes": []}
     if (
         set(payload)
-        != {
-            "schema_version",
-            "trading_date",
-            "requested_lookback",
-            "total_codes",
-            "completed_codes",
-            "failed_codes",
-            "updated_at",
-        }
-        or not _is_schema_version(payload.get("schema_version"))
+        != _CHECKPOINT_FIELDS
+        or not _is_non_bool_int(payload.get("schema_version"))
+        or payload.get("schema_version") != _CHECKPOINT_SCHEMA_VERSION
         or payload.get("trading_date") != trading_date
+        # 断点必须与本次所需的已收盘交易日关联：盘中轮（settled=T-1）写的断点
+        # 在收盘轮（settled=T）自然失效，已完成清单不能跨目标日复用。
+        or payload.get("settled_date") != settled_date
         or not _is_non_bool_int(payload.get("requested_lookback"))
         or payload["requested_lookback"] != lookback
         or payload.get("total_codes") != codes
@@ -835,6 +852,7 @@ def _valid_checkpoint_codes(value: object, codes: list[str]) -> bool:
 def _checkpoint_payload(
     *,
     trading_date: str,
+    settled_date: str,
     lookback: int,
     codes: list[str],
     completed_codes: list[str],
@@ -842,8 +860,9 @@ def _checkpoint_payload(
     updated_at: datetime,
 ) -> dict[str, object]:
     return {
-        "schema_version": _SCHEMA_VERSION,
+        "schema_version": _CHECKPOINT_SCHEMA_VERSION,
         "trading_date": trading_date,
+        "settled_date": settled_date,
         "requested_lookback": lookback,
         "total_codes": codes,
         "completed_codes": completed_codes,

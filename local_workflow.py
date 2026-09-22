@@ -507,6 +507,8 @@ def format_decision_result(decision: Mapping) -> str:
     plan_by_code = {str(plan.get("code", "")).zfill(6): plan for plan in plans}
     first = next((r for r in rows if r.get("code") == decision.get("research_first_choice")), None)
     first_text = f"{first['name']}（{first['code']}）" if first else "无；本轮未生成合格研究对象"
+    if not first and decision.get("research_status") == "blocked_daily_date":
+        first_text = "未生成；候选日线日期全部不合格，本轮无法成立研究排序"
     if not first and decision.get("research_status") == "data_not_ready":
         first_text = "未生成；基础数据不完整，不能判断是否存在合格研究对象"
     executable = decision.get("only_choose_one")
@@ -524,18 +526,60 @@ def format_decision_result(decision: Mapping) -> str:
                "closed_session": "已收盘", "global_data_not_ready": "执行证据未就绪",
                "circ_mv_missing": "缺流通市值"}
     blockers = []
+    market = decision.get("market")
+    market = market if isinstance(market, Mapping) else {}
+    daily_issue = market.get("daily_date_issue")
+    daily_issue = daily_issue if isinstance(daily_issue, Mapping) else {}
+    if daily_issue:
+        actual = "、".join(f"{date}×{count}" for date, count in daily_issue.get("actual_date_counts", {}).items()) or "无日期记录"
+        blockers.append(
+            f"候选日线日期不合格：期望{daily_issue.get('expected_date', '未知')}，实际{actual}；"
+            f"{daily_issue.get('invalid_count', 0)}/{daily_issue.get('evaluated_count', 0)}只被剔除，本轮不生成研究排序；"
+            "属证据失败，不等于策略筛选后无机会"
+        )
     if decision.get("research_status") == "data_not_ready":
         blockers.append("基础数据未通过研究就绪校验")
     if decision.get("execution_status") == "stale_snapshot":
-        blockers.append(f"至少一份输入快照超过120秒；最老快照年龄{decision.get('snapshot_age_seconds', '未知')}秒")
+        time_issues = decision.get("snapshot_time_issues")
+        time_issues = time_issues if isinstance(time_issues, Mapping) else {}
+        stale_inputs = time_issues.get("quote_stale") or []
+        future_inputs = time_issues.get("quote_time_in_future") or []
+        missing_inputs = time_issues.get("quote_time_missing") or []
+        if any(isinstance(item, Mapping) for item in future_inputs):
+            future_text = "、".join(
+                f"{item.get('source')}报价{item.get('observed_at')}领先决策{abs(float(item.get('age_seconds', 0))):.1f}秒"
+                for item in future_inputs if isinstance(item, Mapping))
+            blockers.append(f"报价时间戳领先（非超时）：{future_text}；时间语义未核实前不作为有效执行报价")
+        if any(isinstance(item, Mapping) for item in stale_inputs):
+            stale_text = "、".join(
+                f"{item.get('source')}报价年龄{item.get('age_seconds')}秒"
+                for item in stale_inputs if isinstance(item, Mapping))
+            blockers.append(f"输入快照超过120秒：{stale_text}")
+        if missing_inputs:
+            blockers.append(f"快照时间缺失或无法解析：{'、'.join(str(item) for item in missing_inputs)}")
+        if not (stale_inputs or future_inputs or missing_inputs):
+            blockers.append(f"输入快照时间校验未通过；最老快照年龄{decision.get('snapshot_age_seconds', '未知')}秒")
     if decision.get("execution_status") == "closed_session":
         blockers.append("已收盘，仅供下一交易日核验")
     if decision.get("execution_status") in {"stale_snapshot", "data_insufficient", "blocked"}:
         blockers.append("本轮未取得可执行结论，不等于策略已证明没有买入机会")
     if decision.get("prior_plan_review_status") == "missing":
         blockers.append(f"未找到同日{decision.get('prior_plan_slot', '此前')}冻结计划，本轮当前计划仍独立校验")
+    if decision.get("prior_plan_review_status") == "reviewed_empty":
+        blockers.append(
+            f"已定位同日{decision.get('prior_plan_slot', '此前')}计划文件，但其中无冻结对象可复核，不伪造逐只复核结论"
+        )
     if blockers:
         lines[5:5] = ["具体阻碍：" + "；".join(blockers), ""]
+    minutes_outcome = decision.get("candidate_minutes")
+    minutes_outcome = minutes_outcome if isinstance(minutes_outcome, Mapping) else {}
+    if minutes_outcome:
+        minute_status = str(minutes_outcome.get("status", "未知"))
+        refresh = minutes_outcome.get("price_refresh")
+        refresh = refresh if isinstance(refresh, Mapping) else {}
+        detail = (f"刷新价更新{len(refresh.get('updated_codes', []))}只、缺失{len(refresh.get('missing_codes', []))}只"
+                  if refresh else str(minutes_outcome.get("reason", minutes_outcome.get("error", "")) or "无刷新价"))
+        lines[6:6] = [f"候选分钟补采：{minute_status}（{detail}）。", ""]
     for r in rows:
         why = "、".join(reasons.get(code, code) for code in r.get("reason_codes", [])) or r.get("execution_status", "待核验")
         score = r.get("execution_score")

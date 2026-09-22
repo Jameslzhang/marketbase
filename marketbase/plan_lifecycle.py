@@ -178,7 +178,11 @@ def freeze_plan_bundle(
             "first_published_at": published_at.astimezone(CN).isoformat(),
             "source_path": str(source_path),
             "snapshot_price": price,
-            "snapshot_time": choice.get("observed_at") or row.get("observed_at") or decision.get("observed_at"),
+            # 价格与时间必须同源：刷新价对应其自身 price_observed_at，不能混用快扫旧时间。
+            "snapshot_time": (choice.get("price_observed_at")
+                              if choice.get("price_source") == "candidate_minutes_last_close"
+                              else choice.get("observed_at") or row.get("observed_at")
+                              or decision.get("observed_at")),
             "opportunity_score": choice.get("opportunity_score", row.get("opportunity_score")),
             "execution_score": choice.get("execution_score", row.get("execution_score")),
             "buy_zone": {"low": buy_low, "high": buy_high},
@@ -315,6 +319,13 @@ def review_frozen_plans(
             except ValueError:
                 expired = True
         current_buyable = is_currently_buyable(plan, row, decision, decision_at=reviewed_at)
+        # 证据覆盖范围：已保存分钟可能只覆盖部分时段，结论必须注明实际范围，
+        # 不能把"已保存区间未触及"写成"整个有效期未触及"。
+        evidence_range = None if evidence.empty else {
+            "start": evidence["_timestamp"].iloc[0].tz_convert(CN).isoformat(),
+            "end": evidence["_timestamp"].iloc[-1].tz_convert(CN).isoformat(),
+            "bars": int(len(evidence)),
+        }
         if evidence.empty:
             status, reason = "证据不足", "首次发布时间后没有可核验分钟数据"
         elif expired or bool(protection_hits.any()):
@@ -328,7 +339,11 @@ def review_frozen_plans(
             status = "触及未确认"
             reason = "发布后进入参考买区，但当前完整执行门禁未通过"
         else:
-            status, reason = "未触及", "发布后分钟区间未进入首次冻结买区"
+            status, reason = "未触及", (
+                f"已保存分钟区间{evidence_range['start'][:16]}—{evidence_range['end'][:16]}"
+                f"（{evidence_range['bars']}根）内未进入首次冻结买区；"
+                "区间外时段无证据，不代表整个有效期未触及"
+            )
 
         def first_time(mask: pd.Series) -> str | None:
             if mask.empty or not bool(mask.any()):
@@ -353,6 +368,7 @@ def review_frozen_plans(
                 "reviewed_at": reviewed_at.astimezone(CN).isoformat(),
                 "review_status": status,
                 "review_reason": reason,
+                "evidence_range": evidence_range,
                 "touched_at": first_time(touched),
                 "confirmation_price_touched_at": first_time(confirm_hits),
                 "no_chase_breached_at": first_time(no_chase_hits),

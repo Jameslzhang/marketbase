@@ -539,8 +539,9 @@ def test_malformed_checkpoint_is_rebuilt_as_empty_state(tmp_path, mutation):
 
     _, checkpoint_path = _paths(tmp_path)
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "trading_date": "2026-07-22",
+        "settled_date": "2026-07-22",
         "requested_lookback": 260,
         "total_codes": ["000001"],
         "completed_codes": ["000001"],
@@ -553,9 +554,128 @@ def test_malformed_checkpoint_is_rebuilt_as_empty_state(tmp_path, mutation):
     assert daily_collector._load_checkpoint(
         checkpoint_path,
         trading_date="2026-07-22",
+        settled_date="2026-07-22",
         lookback=260,
         codes=["000001"],
     ) == {"completed_codes": [], "failed_codes": []}
+
+
+def test_checkpoint_from_different_settled_date_is_rejected(tmp_path):
+    # 盘中轮（settled=T-1）写的断点不能在收盘轮（settled=T）复用：
+    # 目标已收盘交易日变化时全部重新进入采集。
+    from marketbase import daily_collector
+
+    _, checkpoint_path = _paths(tmp_path)
+    checkpoint_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "trading_date": "2026-07-22",
+                "settled_date": "2026-07-21",
+                "requested_lookback": 260,
+                "total_codes": ["000001"],
+                "completed_codes": ["000001"],
+                "failed_codes": [],
+                "updated_at": NOW.isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert daily_collector._load_checkpoint(
+        checkpoint_path,
+        trading_date="2026-07-22",
+        settled_date="2026-07-22",
+        lookback=260,
+        codes=["000001"],
+    ) == {"completed_codes": [], "failed_codes": []}
+
+
+def test_intraday_checkpoint_does_not_carry_stale_caches_into_post_close(tmp_path, monkeypatch):
+    # 验收场景：盘中A/B已完成、C失败，A/B缓存末日仍为T-1；
+    # 同日收盘恢复时A/B必须重新增量更新到T，而非只重试C。
+    from marketbase import trade_calendar
+
+    cache_root, checkpoint_path = _paths(tmp_path)
+    cache_root.mkdir()
+    # 盘中轮：13:00北京时间，settled=07-21；收盘轮16:10，settled=07-22。
+    intraday_at = datetime(2026, 7, 22, 13, 0, tzinfo=timezone(timedelta(hours=8)))
+    days = {pd.Timestamp(d).date() for d in ["2026-07-20", "2026-07-21", "2026-07-22"]}
+    monkeypatch.setattr(trade_calendar, "_calendar_dates", days)
+    monkeypatch.setattr(trade_calendar, "_calendar_loaded", True)
+
+    def _t1_history(rows: int = 3, *, source: str = "fixture") -> pd.DataFrame:
+        # 结束于T-1（07-21）的历史：盘中采集的正常结果。
+        dates = pd.date_range("2026-07-17", periods=rows, freq="D")
+        frame = pd.DataFrame(
+            {
+                "日期": dates.strftime("%Y-%m-%d"),
+                "开盘": [10.0 + i for i in range(rows)],
+                "最高": [10.5 + i for i in range(rows)],
+                "最低": [9.5 + i for i in range(rows)],
+                "收盘": [10.2 + i for i in range(rows)],
+                "成交量": [1000 + i for i in range(rows)],
+                "成交额": [10000 + i for i in range(rows)],
+            }
+        )
+        frame.attrs["daily_source"] = source
+        frame.attrs["source_errors"] = ["fixture fallback"]
+        return frame
+
+    intraday_calls: list[str] = []
+
+    def intraday_fetcher(code, **kwargs):
+        intraday_calls.append(code)
+        if code == "000003":
+            raise RuntimeError("temporary endpoint error")
+        return _t1_history()
+
+    collect_daily_universe(
+        ["000001", "000002", "000003"],
+        cache_root=cache_root,
+        checkpoint_path=checkpoint_path,
+        fetcher=intraday_fetcher,
+        now=intraday_at,
+    )
+
+    post_close_at = datetime(2026, 7, 22, 16, 10, tzinfo=timezone(timedelta(hours=8)))
+    post_close_calls: list[str] = []
+
+    def post_close_fetcher(code, *, lookback_days = 260, **kwargs):
+        # 尊重增量tail请求：断点失效后A/B走days_behind<=5的tail路径，
+        # 必须返回覆盖到T（07-22）的末尾若干行，merged末日才能到达settled。
+        post_close_calls.append(code)
+        end = pd.Timestamp("2026-07-22")
+        dates = pd.date_range(end=end, periods=max(1, min(lookback_days, 5)), freq="D")
+        frame = pd.DataFrame(
+            {
+                "日期": dates.strftime("%Y-%m-%d"),
+                "开盘": [10.0 + i for i in range(len(dates))],
+                "最高": [10.5 + i for i in range(len(dates))],
+                "最低": [9.5 + i for i in range(len(dates))],
+                "收盘": [10.2 + i for i in range(len(dates))],
+                "成交量": [1000 + i for i in range(len(dates))],
+                "成交额": [10000 + i for i in range(len(dates))],
+            }
+        )
+        frame.attrs["daily_source"] = "fixture"
+        frame.attrs["source_errors"] = ["fixture fallback"]
+        return frame
+
+    report = collect_daily_universe(
+        ["000001", "000002", "000003"],
+        cache_root=cache_root,
+        checkpoint_path=checkpoint_path,
+        fetcher=post_close_fetcher,
+        now=post_close_at,
+    )
+
+    # A/B虽在盘中"已完成"，收盘轮目标settled变为07-22，必须重新采集更新到T。
+    assert sorted(post_close_calls) == ["000001", "000002", "000003"]
+    assert report.success_count == 3
+    frame, metadata = read_daily_cache(cache_root / "000001.json")
+    assert metadata["latest_date"] == "2026-07-22"
+    assert report.latest_date_by_code["000002"] == "2026-07-22"
 
 
 def test_short_history_is_saved_as_success_without_fabricating_rows(tmp_path):

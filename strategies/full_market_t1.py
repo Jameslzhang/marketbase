@@ -42,6 +42,8 @@ REQUIRED_EXECUTION_FIELDS = (
     "amplitude_pct",
 )
 READINESS_MINUTE_REASONS = ("minute_missing", "vwap_missing")
+MAX_QUOTE_AGE_SECONDS = 120.0
+MAX_QUOTE_LEAD_SECONDS = 30.0
 REQUIRED_HANDOFF_INPUT_KEYS = (
     "market_snapshot_path",
     "daily_indicators_path",
@@ -267,6 +269,9 @@ def build_minute_evidence(minutes: pd.DataFrame, code: str, observed_at: datetim
 
     frame = _normalize_minute_frame(minutes, normalized_code)
 
+    # 腾讯分钟标签是区间起点且实时更新（2026-09-22实测600345）：
+    # 标签 N 的bar在 N+1 分钟开始前未收盘。决策时刻在 N 分内（%H:%M 截断）
+    # 时，只有标签 < N 的bar已结束，与价格刷新的 timestamp+1min<=决策时刻 一致。
     current_minute = observed_at.strftime("%H:%M")
     completed = frame[frame["_time_label"] < current_minute].copy()
     if completed.empty:
@@ -793,6 +798,9 @@ def _prepare_handoff(
         if daily_date not in valid_daily_dates:
             market["daily_input_issues"][code] = "daily_date_invalid"
             daily = {}
+            if isinstance(daily_date, str) and daily_date:
+                market.setdefault("daily_actual_dates", {})
+                market["daily_actual_dates"][daily_date] = market["daily_actual_dates"].get(daily_date, 0) + 1
         stale_audit = _native_mapping(data_audit.get("daily_staleness"))
         if (daily and daily_date == previous_date
                 and code in stale_audit.get("stale_codes", [])
@@ -810,6 +818,18 @@ def _prepare_handoff(
             minute_evidence=minute_evidence,
             executability=executability,
         )
+
+    # 聚合日线日期缺口：候选全部过期时必须呈现总体原因，而不是只逐票报错。
+    date_invalid_count = len(market["daily_input_issues"])
+    if date_invalid_count:
+        market["daily_date_issue"] = {
+            "expected_date": previous_date,
+            "invalid_count": date_invalid_count,
+            "evaluated_count": len(objective_by_code),
+            "actual_date_counts": dict(sorted(
+                market.pop("daily_actual_dates", {}).items(), reverse=True)),
+            "reason": "candidate_daily_cache_stale" if previous_date else "daily_date_unverifiable",
+        }
 
     return {
         "trade_date": candidate_union.get("trade_date"),
@@ -1474,6 +1494,31 @@ def _validate_executability_fields(executability: Mapping) -> tuple[dict[str, ob
     return normalized, reasons
 
 
+def _stock_quote_time_issue(
+    candidate_row: Mapping, decision_at: datetime
+) -> str | None:
+    """Per-stock quote age gate: one fresh quote never vouches for another.
+
+    Applies only when the price came from the candidate-minute refresh; the
+    plain snapshot path is covered by the top-level observed_at contract.
+    """
+    if candidate_row.get("price_source") != "candidate_minutes_last_close":
+        return None
+    observed_text = candidate_row.get("price_observed_at")
+    if not isinstance(observed_text, str) or not observed_text.strip():
+        return "quote_time_missing"
+    try:
+        observed = _parse_iso8601(observed_text, label="price_observed_at")
+    except ValueError:
+        return "quote_time_missing"
+    age = (decision_at - observed).total_seconds()
+    if age > MAX_QUOTE_AGE_SECONDS:
+        return "quote_stale"
+    if age < -MAX_QUOTE_LEAD_SECONDS:
+        return "quote_time_in_future"
+    return None
+
+
 def evaluate_candidate(candidate: Mapping, objective: CandidateObjectiveData, market: Mapping) -> dict[str, object]:
     candidate_row = _native_mapping(candidate)
     objective_row = _coerce_objective(objective)
@@ -1492,6 +1537,14 @@ def evaluate_candidate(candidate: Mapping, objective: CandidateObjectiveData, ma
         objective_row.industry,
         objective_row.minute,
     )
+    # 逐股报价年龄门禁：每股自己的报价时间独立核验，顶层最新时间不为其他股票背书。
+    decision_at_text = market_row.get("decision_at")
+    if isinstance(decision_at_text, str) and decision_at_text:
+        quote_issue = _stock_quote_time_issue(
+            candidate_row, datetime.fromisoformat(decision_at_text))
+        if quote_issue:
+            candidate_status = "data_insufficient"
+            _append_unique(reason_codes, quote_issue)
     if candidate_row.get("circ_mv_missing") is True:
         candidate_status = "data_insufficient"
         _append_unique(reason_codes, "circ_mv_missing")
@@ -1734,13 +1787,39 @@ def build_full_market_decision(candidate_union: Mapping, handoff: Mapping, *, de
     # predate a later same-round candidate quote refresh; static evidence is
     # validated by its own cache/date gates below, not by the 120-second quote TTL.
     candidate_observed_at = candidate_union_row.get("observed_at")
-    observations = [candidate_observed_at] if candidate_observed_at else [handoff_row.get("observed_at")]
-    snapshot_ages = [(decision_at - _parse_iso8601(value, label="observed_at")).total_seconds()
-                     for value in observations if value]
-    stale_snapshot = not snapshot_ages or any(age > 120 or age < -30 for age in snapshot_ages)
+    execution_quote_at = candidate_observed_at or handoff_row.get("observed_at")
+    snapshot_ages = []
+    quote_stale_inputs: list[dict[str, object]] = []
+    quote_future_inputs: list[dict[str, object]] = []
+    quote_missing_inputs: list[str] = []
+    if execution_quote_at:
+        try:
+            age = (decision_at - _parse_iso8601(execution_quote_at, label="observed_at")).total_seconds()
+        except ValueError:
+            quote_missing_inputs.append("candidate_union" if candidate_observed_at else "handoff")
+        else:
+            snapshot_ages.append(age)
+            issue = {"source": "candidate_union" if candidate_observed_at else "handoff",
+                     "observed_at": execution_quote_at, "age_seconds": round(age, 3)}
+            if age > 120:
+                issue["reason"] = "quote_stale"
+                quote_stale_inputs.append(issue)
+            elif age < -30:
+                issue["reason"] = "quote_time_in_future"
+                quote_future_inputs.append(issue)
+    else:
+        quote_missing_inputs.append("candidate_union")
+    stale_snapshot = bool(quote_stale_inputs or quote_future_inputs or quote_missing_inputs)
     if closed_session or stale_snapshot:
         effective_critical_ready = False
-    lifecycle_market = {**market, "critical_ready": effective_critical_ready, "static_ready": static_ready}
+    lifecycle_market = {**market, "critical_ready": effective_critical_ready, "static_ready": static_ready,
+                        # 供 evaluate_candidate 做逐股报价年龄门禁。
+                        "decision_at": local_decision_at.isoformat()}
+    snapshot_time_issues = {
+        "quote_stale": quote_stale_inputs,
+        "quote_time_in_future": quote_future_inputs,
+        "quote_time_missing": quote_missing_inputs,
+    }
 
     evaluated: list[dict[str, object]] = []
     for raw_candidate in _to_native(candidate_union_row.get("candidates", [])) or []:
@@ -1770,6 +1849,9 @@ def build_full_market_decision(candidate_union: Mapping, handoff: Mapping, *, de
                 _append_unique(row["reason_codes"], "closed_session")
             elif stale_snapshot:
                 _append_unique(row["reason_codes"], "stale_snapshot")
+                for reason in ("quote_stale", "quote_time_in_future", "quote_time_missing"):
+                    if snapshot_time_issues.get(reason):
+                        _append_unique(row["reason_codes"], reason)
             if row.get("decision") == "executable_candidate":
                 row["decision"] = "data_insufficient"
 
@@ -1784,8 +1866,14 @@ def build_full_market_decision(candidate_union: Mapping, handoff: Mapping, *, de
     executable = executable_all[:3]
 
     only_choose_one_code = choose_one(evaluated)
+    # 全部候选日线过期时禁止生成研究排序，静态筛选结果不能冒充可用研究对象。
+    daily_date_issue = _native_mapping(market.get("daily_date_issue"))
+    all_daily_invalid = (len(evaluated) > 0
+                         and _coerce_non_negative_int(daily_date_issue.get("invalid_count")) == len(evaluated))
+    research_ready = (lifecycle_market.get("static_ready", effective_critical_ready) is True
+                      and not all_daily_invalid)
     research_choices = build_research_choices(evaluated, objective_by_code_source,
-        static_ready=lifecycle_market.get("static_ready", effective_critical_ready) is True)
+        static_ready=research_ready)
 
     return {
         "schema_version": candidate_union_row.get("schema_version", SCHEMA_VERSION),
@@ -1796,9 +1884,11 @@ def build_full_market_decision(candidate_union: Mapping, handoff: Mapping, *, de
         "observed_at": candidate_union_row.get("observed_at") or handoff_row.get("observed_at"),
         "market": lifecycle_market,
         "global_status": global_status,
-        "research_status": "ready" if static_ready else "data_not_ready",
+        "research_status": "blocked_daily_date" if all_daily_invalid
+                           else "ready" if research_ready else "data_not_ready",
         "execution_status": "closed_session" if closed_session else ("stale_snapshot" if stale_snapshot else (
             "evaluated" if effective_critical_ready else "data_insufficient")),
+        "snapshot_time_issues": snapshot_time_issues,
         "snapshot_age_seconds": max(snapshot_ages) if snapshot_ages else None,
         "pipeline_status": "completed",
         "only_choose_one": only_choose_one_code,
