@@ -1118,7 +1118,10 @@ def main() -> int:
                       production_candidates["volume"].astype(float)).round(3)
     out_df["exec_score"] = production_candidates.apply(_exec_score, axis=1)
     out_df["prehang_price"] = production_candidates.apply(_prehang, axis=1)
-    out_df["exec_state"] = production_candidates.apply(
+    # 2026-09-21 修复：exec_state 必须读 out_df 上刚算好的 exec_score——
+    # 原 bug 在 production_candidates 上 apply（无该列，永远 NaN → 恒为
+    # stop_loss_watch，9/21 早盘 28 只 ≥55 分票被错误一票否决）。
+    out_df["exec_state"] = out_df.apply(
         lambda r: ("buy_watch" if (not pd.isna(r.get("exec_score", float("nan"))) and float(r["exec_score"]) >= 68)
                    else ("reclaim_watch" if (not pd.isna(r.get("exec_score", float("nan"))) and float(r["exec_score"]) >= 55)
                          else "stop_loss_watch")), axis=1)

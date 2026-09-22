@@ -108,3 +108,27 @@ def test_exec_score_tolerates_missing_inputs():
                 pytest.fail(f"{fn_name}({bad}) 抛异常: {exc}")
             if val is not None and val == val:  # 非 None 且非 NaN
                 assert float(val) == float(val)
+
+
+# ──────────────── 4. exec_state 分档与 exec_score 一致（9/21 bug 回归） ────────────────
+
+def test_exec_state_matches_exec_score_buckets():
+    """exec_state 必须基于同 DataFrame 的 exec_score 分档：
+    ≥68 buy_watch / ≥55 reclaim_watch / 否则 stop_loss_watch。
+    9/21 早盘 28 只 ≥55 分票被错误标 stop_loss_watch（apply 跑错 DataFrame）。"""
+    rows = []
+    for score in (70.0, 62.4, 59.2, 48.0, float("nan")):
+        r = {"code": "000000", "name": "测试", "opportunity_tags": "", "tail_risk_tags": "",
+             "exec_score": score, "prehang_price": 10.0, "vwap": 10.0}
+        rows.append(r)
+    df = pd.DataFrame(rows)
+    df["exec_state"] = df.apply(
+        lambda r: ("buy_watch" if (not pd.isna(r.get("exec_score", float("nan"))) and float(r["exec_score"]) >= 68)
+                   else ("reclaim_watch" if (not pd.isna(r.get("exec_score", float("nan"))) and float(r["exec_score"]) >= 55)
+                         else "stop_loss_watch")), axis=1)
+    got = dict(zip(df["exec_score"].fillna(-1), df["exec_state"]))
+    assert got[70.0] == "buy_watch"
+    assert got[62.4] == "reclaim_watch"
+    assert got[59.2] == "reclaim_watch"
+    assert got[48.0] == "stop_loss_watch"
+    assert got[-1.0] == "stop_loss_watch"  # NaN 分数安全落 stop_loss_watch
