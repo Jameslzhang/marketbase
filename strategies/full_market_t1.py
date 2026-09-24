@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 import pandas as pd
+from marketbase.minute_time import completed_minute_mask
 
 from strategies.strategy_lifecycle.channel_identifier import ChannelIdentifier
 from strategies.strategy_lifecycle.dual_axis import DualAxis, DualAxisDecision
@@ -149,16 +150,49 @@ def _normalize_time_label(value) -> str | None:
         text = value.strip()
         if not text:
             return None
-        if "T" in text:
-            return datetime.fromisoformat(text).strftime("%H:%M")
+        if "T" in text or (len(text) >= 10 and text[4:5] == "-"):
+            try:
+                stamp = pd.Timestamp(text)
+            except (ValueError, TypeError):
+                return None
+            if stamp.tzinfo is not None:
+                stamp = stamp.tz_convert("Asia/Shanghai")
+            return stamp.strftime("%H:%M")
         if len(text) == 4 and text.isdigit():
             return f"{text[:2]}:{text[2:]}"
         if len(text) >= 5 and text[2] == ":":
             return text[:5]
         return text
     if hasattr(value, "strftime"):
-        return value.strftime("%H:%M")
+        stamp = pd.Timestamp(value)
+        if stamp.tzinfo is not None:
+            stamp = stamp.tz_convert("Asia/Shanghai")
+        return stamp.strftime("%H:%M")
     return None
+
+
+MINUTE_VOLUME_UNIT_LOTS = "hand"
+MINUTE_VOLUME_UNIT_SHARES = "share"
+MINUTE_VOLUME_UNIT_UNKNOWN = "unknown"
+# 归一化后统一为股；列名避免与来源volume冲突导致二次换算。
+_NORMALIZED_VOLUME_UNIT = MINUTE_VOLUME_UNIT_SHARES
+
+
+def _minute_frame_volume_unit(frame: pd.DataFrame) -> str:
+    """读取来源volume单位：显式列优先；无列视为unknown，不凭价格差猜测。"""
+    if "volume_unit" in frame.columns:
+        values = frame["volume_unit"].dropna().astype(str).str.strip().str.lower()
+        distinct = {v for v in values if v}
+        if len(distinct) == 1:
+            unit = distinct.pop()
+            if unit in {"hand", "lot", "hands", "lots", "shou"}:
+                return MINUTE_VOLUME_UNIT_LOTS
+            if unit in {"share", "shares", "gu"}:
+                return MINUTE_VOLUME_UNIT_SHARES
+            return MINUTE_VOLUME_UNIT_UNKNOWN
+        if distinct:
+            return MINUTE_VOLUME_UNIT_UNKNOWN
+    return MINUTE_VOLUME_UNIT_UNKNOWN
 
 
 def _normalize_minute_frame(minutes: pd.DataFrame, code: str) -> pd.DataFrame:
@@ -182,6 +216,20 @@ def _normalize_minute_frame(minutes: pd.DataFrame, code: str) -> pd.DataFrame:
     frame["_close"] = pd.to_numeric(frame.get("close"), errors="coerce")
     frame["_volume"] = pd.to_numeric(frame.get("volume"), errors="coerce")
     frame["_amount"] = pd.to_numeric(frame.get("amount"), errors="coerce")
+    # C01：按来源声明的volume_unit做一次边界换算，幂等——
+    # 已归一（_volume列独立于来源volume传入）或已是股的输入不再乘100；
+    # 未知单位不凭价格差自动修复，保留原值并标记，由上层关闭依赖执行判断。
+    # 注意：_volume在上方总是被创建，判断依据是来源volume列是否已被归一替换。
+    source_volume_normalized = "_source_volume_normalized" in frame.columns
+    if not source_volume_normalized:
+        unit = _minute_frame_volume_unit(frame)
+        frame["_volume_unit"] = unit
+        if unit == MINUTE_VOLUME_UNIT_LOTS:
+            frame["_volume"] = frame["_volume"] * 100.0
+        elif unit == MINUTE_VOLUME_UNIT_UNKNOWN:
+            frame["_volume_unit_unknown"] = True
+    else:
+        frame["_volume_unit"] = MINUTE_VOLUME_UNIT_SHARES
     frame = frame.dropna(subset=["_close", "_volume", "_amount"])
     return frame.sort_values("_time_label")
 
@@ -248,6 +296,43 @@ def _derive_candidate_fee_adjusted_rr(candidate: Mapping[str, object], protectio
     return round(adjusted_reward / adjusted_risk, 4), CANDIDATE_FEE_SOURCE, FEE_ADJUSTED_RR_FORMULA_VERSION
 
 
+def compute_execution_fee_adjusted_rr(
+    *,
+    entry_price: float,
+    protect: float | None,
+    target_1_low: float | None,
+) -> tuple[float | None, str]:
+    """C03：以刷新价为准的执行收益风险比（与计划参考RR分离）。
+
+    输入为刷新价、冻结保护位与最近真实第一压力（target_1_low）。
+    缺失原因细分：protect_missing/target_missing/target_not_above_entry/
+    entry_at_or_below_protect/non_positive_net_reward/entry_missing。
+    价格变化时结果同步变化；不抬高目标凑RR。
+    """
+    if not _is_finite_positive(entry_price):
+        return None, "entry_missing"
+    if not _is_finite_positive(protect):
+        return None, "protect_missing"
+    if not _is_finite_positive(target_1_low):
+        return None, "target_missing"
+    if entry_price <= protect:
+        return None, "entry_at_or_below_protect"
+    if target_1_low <= entry_price:
+        # 目标低于现价是明确否决，不是接口缺字段。
+        return None, "target_not_above_entry"
+    gross_reward = target_1_low - entry_price
+    gross_risk = entry_price - protect
+    if gross_reward <= 0 or gross_risk <= 0:
+        return None, "non_positive_net_reward"
+    estimated_buy_cost = entry_price * 0.00025
+    estimated_sell_cost = target_1_low * 0.00125
+    adjusted_reward = gross_reward - estimated_buy_cost - estimated_sell_cost
+    adjusted_risk = gross_risk + estimated_buy_cost
+    if adjusted_reward <= 0 or adjusted_risk <= 0:
+        return None, "non_positive_net_reward"
+    return round(adjusted_reward / adjusted_risk, 4), FEE_ADJUSTED_RR_FORMULA_VERSION
+
+
 def build_minute_evidence(minutes: pd.DataFrame, code: str, observed_at: datetime) -> dict[str, object]:
     normalized_code = _normalize_code(code)
     reason_codes: list[str] = []
@@ -269,11 +354,8 @@ def build_minute_evidence(minutes: pd.DataFrame, code: str, observed_at: datetim
 
     frame = _normalize_minute_frame(minutes, normalized_code)
 
-    # 腾讯分钟标签是区间起点且实时更新（2026-09-22实测600345）：
-    # 标签 N 的bar在 N+1 分钟开始前未收盘。决策时刻在 N 分内（%H:%M 截断）
-    # 时，只有标签 < N 的bar已结束，与价格刷新的 timestamp+1min<=决策时刻 一致。
-    current_minute = observed_at.strftime("%H:%M")
-    completed = frame[frame["_time_label"] < current_minute].copy()
+    # 与执行价格刷新共用日期、时区、标签语义及采集完成边界。
+    completed = frame.loc[completed_minute_mask(frame, observed_at)].copy()
     if completed.empty:
         return {
             "code": normalized_code,
@@ -340,6 +422,10 @@ def build_minute_evidence(minutes: pd.DataFrame, code: str, observed_at: datetim
             reason_codes.append("hold_below_vwap")
         if not bool((hold["_close"] >= named_pivot).all()):
             reason_codes.append("hold_below_pivot")
+    # C01：来源单位未知时不猜换算，依赖量的执行判断必须关闭。
+    if bool(frame.get("_volume_unit_unknown", pd.Series(dtype=bool)).fillna(False).any()):
+        reason_codes.append("minute_volume_unit_unknown")
+        confirmed = False
 
     return {
         "code": normalized_code,
@@ -353,6 +439,7 @@ def build_minute_evidence(minutes: pd.DataFrame, code: str, observed_at: datetim
         "afternoon_vwap": afternoon_vwap,
         "pivot": named_pivot,
         "named_pivot": named_pivot,
+        "volume_unit": str(frame["_volume_unit"].iloc[0]) if "_volume_unit" in frame.columns else MINUTE_VOLUME_UNIT_UNKNOWN,
         "execution_rule_version": EXECUTION_RULE_VERSION,
         "reason_codes": reason_codes,
     }
@@ -1545,6 +1632,12 @@ def evaluate_candidate(candidate: Mapping, objective: CandidateObjectiveData, ma
         if quote_issue:
             candidate_status = "data_insufficient"
             _append_unique(reason_codes, quote_issue)
+    # C04：候选分钟预算外未刷新的对象不可执行——快扫价缺当前轮分钟证据，
+    # 顶层observed_at可能被其他股票的刷新时间背书，必须显式关闭。
+    if candidate_row.get("minute_refresh_skipped") is True:
+        candidate_status = "data_insufficient"
+        _append_unique(reason_codes,
+                       str(candidate_row.get("minute_refresh_skip_reason") or "minute_refresh_not_requested"))
     if candidate_row.get("circ_mv_missing") is True:
         candidate_status = "data_insufficient"
         _append_unique(reason_codes, "circ_mv_missing")
@@ -1653,6 +1746,15 @@ def evaluate_candidate(candidate: Mapping, objective: CandidateObjectiveData, ma
         gate_failures.append("candidate_untradable")
     if fee_adjusted_rr is None or fee_adjusted_rr < 1.5:
         gate_failures.append("fee_adjusted_rr_below_threshold")
+    # C03：刷新价存在时执行门禁读取执行RR（按刷新价重算），不沿用快扫旧值。
+    execution_rr = _coerce_float(candidate_row.get("execution_fee_adjusted_rr"))
+    if candidate_row.get("price_source") == "candidate_minutes_last_close":
+        if execution_rr is None:
+            # 明确否决原因优先于笼统缺失（target_not_above_entry等）。
+            gate_failures.append(
+                f"execution_rr_{candidate_row.get('execution_fee_adjusted_rr_reason') or 'missing'}")
+        elif execution_rr < 1.5:
+            gate_failures.append("execution_fee_adjusted_rr_below_threshold")
 
     if price_band == "shadow_40_50":
         row["reason_codes"] = ["shadow_price_band", *gate_failures]
@@ -1704,9 +1806,12 @@ def build_research_choices(rows, objectives, *, static_ready):
     """Rank static research separately; missing minutes never become an entry plan."""
     if not static_ready:
         return []
+    from marketbase.strategy_v9 import entry_priority
     choices = []
     for row in sorted(rows, key=lambda r: (
-            r.get("buyable") is True, r.get("decision") == "conditional_watch",
+            r.get("buyable") is True,
+            entry_priority(r) if r.get("strategy_version") == "9.0.0" else (False, False, 0, 0),
+            r.get("decision") == "conditional_watch",
             _coerce_float(r.get("opportunity_score")) or 0,
             _coerce_float(r.get("execution_score")) or 0, str(r.get("code", ""))), reverse=True):
         code = _normalize_code(row.get("code", ""))

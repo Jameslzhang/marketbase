@@ -841,6 +841,95 @@ def test_result_renders_versioned_plan_and_prior_plan_reviews_from_decision():
     assert "发布后进入参考买区" in body
 
 
+def test_result_renders_execution_refresh_and_frozen_plan_evidence():
+    old_plan = {
+        "plan_id": "2026-09-24-1130-002290-v1", "slot": "1130", "code": "002290",
+        "first_published_at": "2026-09-24T11:33:46+08:00",
+        "snapshot_price": 75.3, "snapshot_time": "2026-09-24T11:30:00+08:00",
+        "buy_zone": {"low": 73.24, "high": 74.89},
+        "confirmation_price": None, "confirmation_condition": "待分钟确认",
+        "no_chase_price": 76.51, "protection_price": 71.18,
+        "target_1": {"low": 77.8, "high": 77.8},
+        "target_2": {"low": None, "high": None},
+        "target_1_source": "high", "target_2_source": None,
+        "valid_until": "2026-09-24T14:50:00+08:00",
+    }
+    new_plan = {
+        **old_plan, "plan_id": "2026-09-24-1345-002290-v1", "slot": "1345",
+        "snapshot_price": 74.54, "snapshot_time": "2026-09-24T13:47:00+08:00",
+        "buy_zone": {"low": 72.51, "high": 74.16},
+        "no_chase_price": 75.77, "protection_price": 70.45,
+        "target_1": {"low": 74.6, "high": 74.6},
+        "target_2": {"low": 77.8, "high": 77.8},
+        "target_1_source": "boll_upper", "target_2_source": "high",
+        "missing_fields": ["confirmation_price"], "validation_errors": [],
+        "currently_buyable": False, "publication_state": "等待回踩",
+    }
+    decision = {
+        "observed_at": "2026-09-24T13:47:00+08:00",
+        "decision_at": "2026-09-24T13:47:53+08:00",
+        "research_status": "ready", "execution_status": "evaluated",
+        "pipeline_status": "completed", "plan_status": "incomplete",
+        "only_choose_one": None, "research_first_choice": "002290",
+        "research_choices": [{
+            "rank": 1, "code": "002290", "name": "禾盛新材",
+            "scan_price": 74.57, "price": 74.54,
+            "price_observed_at": "2026-09-24T13:47:00+08:00",
+            "price_source": "candidate_minutes_last_close",
+            "opportunity_score": 75, "execution_score": 42.24,
+            "fee_adjusted_rr": 0.088, "buyable": False,
+            "reason_codes": ["industry_sync_missing"],
+            "daily_reference_date": "2026-09-23",
+        }],
+        "candidate_minutes": {"status": "collected", "price_refresh": {
+            "per_stock": [{"code": "002290", "execution_fee_adjusted_rr": None,
+                           "execution_fee_adjusted_rr_reason": "non_positive_net_reward"}],
+        }},
+        "plan_bundle": {"plan_status": "incomplete", "plans": [new_plan]},
+        "prior_plan_reviews": [{
+            "plan_id": "2026-09-24-0945-603713-v1", "code": "603713",
+            "name": "早盘观察", "rank_change": "跌出前三",
+            "review_status": "证据不足", "currently_buyable": False,
+            "frozen_plan": {"slot": "0945", "buy_zone": {"low": 10, "high": 11}},
+        }, {
+            "plan_id": old_plan["plan_id"], "code": "002290", "name": "禾盛新材",
+            "rank_change": "降级", "original_opportunity_score": 80,
+            "current_opportunity_score": 75, "original_execution_score": 52.65,
+            "current_execution_score": 42.24, "current_price": 74.54,
+            "current_price_as_of": "2026-09-24T13:47:00+08:00",
+            "current_price_source": "candidate_minutes_last_close",
+            "review_status": "触及未确认", "review_reason": "进入参考买区，确认未通过",
+            "evidence_range": {"start": "2026-09-24T13:01:00+08:00",
+                               "end": "2026-09-24T13:47:00+08:00", "bars": 47},
+            "touched_at": "2026-09-24T13:12:00+08:00",
+            "confirmation_price_touched_at": None,
+            "no_chase_breached_at": None, "currently_buyable": False,
+            "frozen_plan": old_plan,
+        }],
+    }
+
+    body = local_workflow.format_decision_result(decision)
+
+    assert "### 11:30冻结计划逐只复核" in body
+    assert "### 09:45冻结计划逐只复核" in body
+    assert body.index("### 11:30冻结计划逐只复核") < body.index("### 09:45冻结计划逐只复核")
+    assert "2026-09-24-1130-002290-v1 → 2026-09-24-1345-002290-v1" in body
+    assert "73.24-74.89" in body and "72.51-74.16" in body
+    assert "2026-09-24T11:33:46+08:00" in body
+    assert "2026-09-24T13:12:00+08:00" in body
+    assert "2026-09-24T13:01:00+08:00" in body and "47根" in body
+    assert "74.54 / 2026-09-24T13:47:00+08:00 / candidate_minutes_last_close" in body
+    assert "0.088" in body and "non_positive_net_reward" in body
+    assert "行业同步证据缺失" in body
+    assert "刷新价费后净收益非正" in body
+    assert "当前价高于参考买区" in body
+    assert "执行分低于68" in body
+    assert "buyable=false" in body
+    assert "validation_errors=[]" in body
+    assert "research_status=ready" in body and "plan_status=incomplete" in body
+    assert "2026-09-23" in body
+
+
 def test_empty_minute_refresh_does_not_publish_old_shared_file(tmp_path, monkeypatch):
     cache = tmp_path / "cache"
     cache.mkdir()

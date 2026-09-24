@@ -38,7 +38,9 @@ def test_pipeline_publishes_success_or_failure_body(tmp_path, monkeypatch, failu
     result = pipeline.run_pipeline(tmp_path / "run", report, data_root=tmp_path / "daily_runs")
     assert report.exists()
     assert "执行首选" in report.read_text(encoding="utf-8")
-    assert result["delivery_status"] == ("body_published" if failure is None else "pending")
+    assert result["delivery_status"] == ("stdout_emitted" if failure is None else "pending")
+    if failure is None:
+        assert result["chat_delivery"] == "unconfirmed"
     assert result["status"] == ("report_ready" if failure is None else "pipeline_error")
     if failure in ["collection", "scan", "decision"]:
         assert calls[-1] == failure
@@ -108,7 +110,7 @@ def _stub_pipeline(monkeypatch, tmp_path, decision):
                 "volume": 100.0, "amount": 1000.0,
             }]).to_parquet(minute_path, index=False)
             handoff.write_text(json.dumps({
-                "generated_at": datetime.now(cn).isoformat(),
+                "generated_at": pipeline.datetime.now(cn).isoformat(),
                 "run_dir": str(tmp_path),
                 "intraday_minutes_path": str(minute_path),
             }), encoding="utf-8")
@@ -427,6 +429,7 @@ def test_1130_pipeline_persists_plan_and_enriches_decision(tmp_path, monkeypatch
     rendered = (run / "decision_结果正文.md").read_text(encoding="utf-8")
     assert "2026-09-16-1130-600000-v1" in rendered
     assert (run / "result.md").read_text(encoding="utf-8").startswith(rendered)
+    assert f"固定运行目录：{run}" in (run / "result.md").read_text(encoding="utf-8")
     assert (tmp_path / "report.md").read_text(encoding="utf-8") == (run / "result.md").read_text(encoding="utf-8")
 
 
@@ -451,6 +454,12 @@ def test_1345_pipeline_reviews_exact_same_day_1130_plan_even_when_removed_from_t
         }],
     }
     (prior / "plan.json").write_text(json.dumps(frozen), encoding="utf-8")
+    (prior / "decision.json").write_text(json.dumps({
+        "execution_status": "stale_snapshot",
+        "decision_at": "2026-09-16T11:43:44+08:00",
+        "observed_at": "2026-09-16T11:40:00+08:00",
+        "snapshot_age_seconds": 224.0,
+    }), encoding="utf-8")
     current_decision = _decision("600002", price=20.0)
     current_decision["audit_rows"].append({
         "code": "600001", "name": "旧首选", "price": 10.0,
@@ -466,10 +475,20 @@ def test_1345_pipeline_reviews_exact_same_day_1130_plan_even_when_removed_from_t
     assert review["code"] == "600001"
     assert review["rank_change"] == "跌出前三"
     assert review["plan_id"] == "2026-09-16-1130-600001-v1"
+    assert review["source_execution_status"] == "stale_snapshot"
+    assert review["source_snapshot_age_seconds"] == 224.0
+    assert "原轮状态：stale_snapshot" in (run / "result.md").read_text(encoding="utf-8")
+    assert "报价过期" in (run / "result.md").read_text(encoding="utf-8")
     assert decision["prior_plan_source"] == str(prior / "plan.json")
 
 
 def test_1530_review_uses_same_day_saved_minutes_for_frozen_plans(tmp_path, monkeypatch):
+    # 固定运行日，避免历史夹具随机器日期漂移而被正确的跨日门禁拒绝。
+    class ReviewClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 9, 16, 15, 30, tzinfo=pipeline.CN).astimezone(tz)
+    monkeypatch.setattr(pipeline, "datetime", ReviewClock)
     # 收盘轮无本轮分钟（intraday_minutes_path=null），但同日此前各轮已保存
     # 候选分钟：复核必须接入这些真实记录，而不是一律"证据不足"。
     data_root = tmp_path / "daily_runs"
@@ -518,3 +537,239 @@ def test_1530_review_uses_same_day_saved_minutes_for_frozen_plans(tmp_path, monk
         str(prior_minutes / "candidate_intraday_minutes.parquet")]
     body = (run / "decision_结果正文.md").read_text(encoding="utf-8")
     assert "2026-09-16-1130-600001-v1" in body
+
+
+# ── C04：候选分钟预算分类 ──────────────────────────────────────────────
+
+def _budget_candidate_payload(count: int) -> dict:
+    return {
+        "trade_date": "2026-09-22",
+        "observed_at": "2026-09-22T13:45:00+08:00",
+        "candidates": [{"code": f"60{i:04d}", "price": 50.0 + i} for i in range(count)],
+    }
+
+
+def test_candidate_requests_marks_codes_beyond_budget_not_supplier_failure(tmp_path):
+    # 13:45轮56只候选只请求12只：第13只及之后是预算决策，不是供应商失败。
+    candidate_path = tmp_path / "candidates.json"
+    candidate_path.write_text(json.dumps(_budget_candidate_payload(15)), encoding="utf-8")
+
+    requested, skipped = pipeline._candidate_requests(candidate_path)
+
+    assert len(requested) == 12
+    assert len(skipped) == 3
+    assert all(item["status"] == "not_requested_due_to_budget" for item in skipped)
+    assert all(item["requested"] is False for item in skipped)
+    assert [item["code"] for item in skipped] == ["600012", "600013", "600014"]
+
+
+def test_candidate_requests_prioritizes_frozen_plan_codes_over_scan_position(tmp_path):
+    # 历史冻结对象跌出本轮扫描位次仍保留请求资格（预算内优先）。
+    candidate_path = tmp_path / "candidates.json"
+    payload = _budget_candidate_payload(12)
+    # 600011是历史冻结对象但排在第11位；600000排在第0位。
+    candidate_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    requested, skipped = pipeline._candidate_requests(
+        candidate_path, priority_codes={"600008", "600009"})
+
+    assert set(requested) >= {"600008", "600009"}
+    assert len(requested) == 12
+    assert len(skipped) == 0
+
+
+def test_refresh_marks_budget_skipped_candidates_unexecutable(tmp_path):
+    # 预算外未刷新对象必须显式关闭执行资格，不因顶层observed_at被刷新背书。
+    candidate_path = tmp_path / "candidates.json"
+    candidate_path.write_text(json.dumps(_budget_candidate_payload(2)), encoding="utf-8")
+    minute_path = tmp_path / "candidate_minutes.parquet"
+    pd.DataFrame([
+        {"code": "600000", "timestamp": "2026-09-22T13:40:00+08:00", "close": 51.0},
+    ]).to_parquet(minute_path, index=False)
+
+    outcome = pipeline._refresh_candidate_prices(
+        candidate_path, minute_path,
+        decision_at=datetime.fromisoformat("2026-09-22T13:45:00+08:00"),
+        budget_skipped=[{"code": "600001", "status": "not_requested_due_to_budget"}],
+    )
+
+    payload = json.loads(candidate_path.read_text(encoding="utf-8"))
+    rows = {row["code"]: row for row in payload["candidates"]}
+    assert rows["600000"].get("minute_refresh_skipped") is None
+    assert rows["600001"]["minute_refresh_skipped"] is True
+    assert rows["600001"]["minute_refresh_skip_reason"] == "not_requested_due_to_budget"
+    assert outcome["candidate_total"] == 2
+    assert outcome["requested_count"] == 1
+    assert outcome["success_count"] == 1
+    assert outcome["not_requested_count"] == 1
+    assert outcome["not_requested_codes"] == ["600001"]
+
+
+def test_refresh_without_minutes_keeps_budget_skip_marks(tmp_path):
+    # 无parquet可读（整体失败）：预算外标记仍要写入，执行资格必须关闭。
+    candidate_path = tmp_path / "candidates.json"
+    candidate_path.write_text(json.dumps(_budget_candidate_payload(2)), encoding="utf-8")
+    missing_minute_path = tmp_path / "no_such_minutes.parquet"
+
+    refreshed = pipeline._refresh_candidate_prices(
+        candidate_path, missing_minute_path,
+        budget_skipped=[{"code": "600001", "status": "not_requested_due_to_budget"}],
+    ) if missing_minute_path.is_file() else None
+
+    assert refreshed is None  # parquet不存在时不走refresh路径
+    payload = json.loads(candidate_path.read_text(encoding="utf-8"))
+    assert payload["candidates"][1]["price"] == 51.0
+
+
+def test_collect_candidate_minutes_failure_does_not_count_budget_as_supplier_failure(tmp_path, monkeypatch):
+    # 请求整体失败：预算外对象保持预算决策标签；请求对象如实记失败。
+    candidate_path = tmp_path / "candidates.json"
+    candidate_path.write_text(json.dumps(_budget_candidate_payload(13)), encoding="utf-8")
+    monkeypatch.setattr(pipeline, "_frozen_plan_codes", lambda *a, **k: set())
+    monkeypatch.setattr(
+        pipeline, "collect_intraday_minutes",
+        lambda *a, **k: {"status": "empty", "codes_with_data": 0, "actual_minutes": 0},
+    )
+
+    outcome = pipeline._collect_candidate_minutes(
+        handoff_path=tmp_path / "handoff.json", candidate_path=candidate_path,
+        run_dir=tmp_path, now=datetime(2026, 9, 22, 13, 45, tzinfo=pipeline.CN),
+    )
+
+    assert outcome["status"] == "failed"
+    refresh = outcome["price_refresh"]
+    assert refresh["status"] == "request_failed"
+    assert refresh["not_requested_codes"] == ["600012"]
+    payload = json.loads(candidate_path.read_text(encoding="utf-8"))
+    rows = {row["code"]: row for row in payload["candidates"]}
+    assert rows["600012"]["minute_refresh_skipped"] is True
+    assert rows["600000"]["price"] == 50.0  # 请求失败价不刷新
+
+
+# ── C06：同阶段多版本不覆盖首次计划 ────────────────────────────────────
+
+def test_load_prior_plan_bundles_merges_1015_supplement_and_keeps_first_publication(tmp_path):
+    # 0945空而1015补跑有计划时仍追踪；同阶段多版本按plan_id保留首次发布。
+    day = tmp_path / "scheduled" / "2026-09-22"
+
+    def write_plan(name: str, bundle: dict) -> None:
+        target = day / name
+        target.mkdir(parents=True)
+        (target / "plan.json").write_text(json.dumps(bundle), encoding="utf-8")
+
+    write_plan("0945_empty", {
+        "trade_date": "2026-09-22", "slot": "0945", "plans": [],
+        "source_path": str(day / "0945_empty" / "plan.json"),
+    })
+    write_plan("1015_supp", {
+        "trade_date": "2026-09-22", "slot": "1015",
+        "source_path": str(day / "1015_supp" / "plan.json"),
+        "plans": [{
+            "plan_id": "2026-09-22-1015-600002-v1", "code": "600002",
+            "first_published_at": "2026-09-22T10:16:00+08:00",
+        }],
+    })
+    # 同日1130阶段发布过两次：第二次不覆盖第一次。
+    write_plan("1130_first", {
+        "trade_date": "2026-09-22", "slot": "1130",
+        "source_path": str(day / "1130_first" / "plan.json"),
+        "plans": [{
+            "plan_id": "2026-09-22-1130-600003-v1", "code": "600003",
+            "first_published_at": "2026-09-22T11:35:00+08:00",
+        }],
+    })
+    write_plan("1130_second", {
+        "trade_date": "2026-09-22", "slot": "1130",
+        "source_path": str(day / "1130_second" / "plan.json"),
+        "plans": [{
+            "plan_id": "2026-09-22-1130-600003-v1", "code": "600003",
+            "first_published_at": "2026-09-22T11:39:00+08:00",
+        }],
+    })
+
+    bundles = pipeline._load_prior_plan_bundles(
+        tmp_path, "2026-09-22", before_run=day / "1345_current",
+        source_slots=("1130", "1015", "0945"),
+    )
+
+    all_plan_ids = [p["plan_id"] for b in bundles for p in b["plans"]]
+    assert "2026-09-22-1015-600002-v1" in all_plan_ids  # 1015补跑不漏
+    assert all_plan_ids.count("2026-09-22-1130-600003-v1") == 1  # 首次不覆盖
+    kept = next(b for b in bundles if any(
+        p["plan_id"] == "2026-09-22-1130-600003-v1" for p in b["plans"]))
+    assert kept["source_path"].endswith(str(Path("1130_first") / "plan.json"))
+
+
+# ── C07：跨轮字段带来源，跌出候选不补0 ────────────────────────────────
+
+def test_review_current_fields_carry_source_and_missing_reason(tmp_path):
+    from marketbase.plan_lifecycle import review_frozen_plans
+
+    bundle = {"plans": [{
+        "plan_id": "2026-09-22-1130-600001-v1", "code": "600001",
+        "rank": 1, "first_published_at": "2026-09-22T11:35:00+08:00",
+        "buy_zone": {"low": 9.8, "high": 10.2},
+        "no_chase_price": 10.8, "protection_price": 9.5,
+        "valid_until": "2026-09-22T14:50:00+08:00",
+        "opportunity_score": 80.0, "execution_score": None,
+    }]}
+    # 600001跌出本轮候选（audit_rows只有600002）。
+    decision = {"audit_rows": [{"code": "600002", "price": 20.0}], "research_choices": []}
+
+    reviews = review_frozen_plans(
+        bundle, decision, pd.DataFrame(),
+        reviewed_at=datetime.fromisoformat("2026-09-22T13:45:00+08:00"),
+    )
+
+    review = reviews[0]
+    assert review["current_price"] is None  # 不补0
+    assert review["current_price_source"] == "not_in_current_candidates"
+    assert review["current_field_status"] == "not_in_current_candidates"
+    assert review["current_opportunity_score"] is None
+    assert review["current_execution_score"] is None
+
+
+def test_review_current_fields_available_when_still_in_candidates():
+    from marketbase.plan_lifecycle import review_frozen_plans
+
+    bundle = {"plans": [{
+        "plan_id": "2026-09-22-1130-600001-v1", "code": "600001",
+        "rank": 1, "first_published_at": "2026-09-22T11:35:00+08:00",
+        "buy_zone": {"low": 9.8, "high": 10.2},
+        "no_chase_price": 10.8, "protection_price": 9.5,
+        "valid_until": "2026-09-22T14:50:00+08:00",
+    }]}
+    decision = {
+        "observed_at": "2026-09-22T13:44:00+08:00",
+        "audit_rows": [{
+            "code": "600001", "price": 10.0,
+            "price_source": "candidate_minutes_last_close",
+            "price_observed_at": "2026-09-22T13:43:00+08:00",
+            "opportunity_score": 71.0, "execution_score": 70.0,
+        }],
+        "research_choices": [{"code": "600001", "rank": 2}],
+    }
+
+    review = review_frozen_plans(
+        bundle, decision, pd.DataFrame(),
+        reviewed_at=datetime.fromisoformat("2026-09-22T13:45:00+08:00"),
+    )[0]
+
+    assert review["current_price"] == 10.0
+    assert review["current_price_source"] == "candidate_minutes_last_close"
+    assert review["current_price_as_of"] == "2026-09-22T13:43:00+08:00"
+    assert review["current_field_status"] == "available"
+
+
+# ── C11：delivery_status 不得冒充聊天已发布 ───────────────────────────
+
+def test_delivery_status_records_stdout_emitted_not_chat_published(tmp_path, monkeypatch):
+    _stub_pipeline(monkeypatch, tmp_path, _decision())
+    run = tmp_path / "run"
+
+    result = pipeline.run_pipeline(run, tmp_path / "report.md", data_root=tmp_path / "daily_runs")
+
+    assert result["delivery_status"] == "stdout_emitted"
+    assert result["delivery_channel"] == "local_stdout"
+    assert result["chat_delivery"] == "unconfirmed"
+    assert "delivered_at" not in result

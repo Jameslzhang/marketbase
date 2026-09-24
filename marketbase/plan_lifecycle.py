@@ -11,6 +11,7 @@ import math
 from typing import Mapping
 
 import pandas as pd
+from marketbase.minute_time import BAR_LABEL_SEMANTICS, completed_minute_mask
 
 
 CN = timezone(timedelta(hours=8))
@@ -85,7 +86,7 @@ def is_currently_buyable(
 ) -> bool:
     """Return true only when every frozen execution gate is currently valid."""
     zone = _mapping(plan.get("buy_zone"))
-    if plan.get("validation_errors"):
+    if plan.get("validation_errors") or (plan.get("strategy_version") == "9.0.0" and plan.get("missing_fields")):
         return False
     low, high = _float(zone.get("low")), _float(zone.get("high"))
     price = _float(row.get("price"))
@@ -98,7 +99,7 @@ def is_currently_buyable(
         return False
     if BLOCKING_REASON_CODES.intersection(str(code) for code in row.get("reason_codes", [])):
         return False
-    if decision.get("execution_status") != "ready" or age > MAX_SNAPSHOT_AGE_SECONDS:
+    if decision.get("execution_status") not in {"ready", "evaluated"} or not -30 <= age <= MAX_SNAPSHOT_AGE_SECONDS:
         return False
     if not low <= price <= high or (chase is not None and price > chase):
         return False
@@ -119,6 +120,7 @@ def freeze_plan_bundle(
     slot: str,
     published_at: datetime,
     source_path: Path,
+    trading_calendar: list[str] | None = None,
 ) -> dict:
     """Freeze same-round research prices into a versioned plan bundle."""
     if published_at.tzinfo is None:
@@ -152,6 +154,9 @@ def freeze_plan_bundle(
             "target_2_low": target_2["low"],
             "target_2_high": target_2["high"],
         }
+        if row.get("strategy_version") == "9.0.0":
+            required.pop("target_2_low")
+            required.pop("target_2_high")
         missing.extend(key for key, value in required.items() if value is None)
         validation_errors = []
         if buy_low is not None and buy_high is not None:
@@ -187,10 +192,15 @@ def freeze_plan_bundle(
             "execution_score": choice.get("execution_score", row.get("execution_score")),
             "buy_zone": {"low": buy_low, "high": buy_high},
             "confirmation_price": confirm,
+            # C05：确认价是数据合同字段——有真实来源才填，绝不能用buy_high/
+            # no_chase自动替代；未定义时保持incomplete并标注待策略授权。
+            "confirmation_price_source": (
+                "audit_row_confirm_price" if confirm is not None else None
+            ),
             "confirmation_condition": (
                 "价格达到确认价且分钟VWAP、量能及全部执行门禁通过"
                 if confirm is not None
-                else "尚无可核验确认价；需分钟VWAP、量能及全部执行门禁重新确认"
+                else "确认价定义待策略授权；当前无可用确认价，需分钟VWAP、量能及全部执行门禁重新确认"
             ),
             "no_chase_price": no_chase,
             "protection_price": protection,
@@ -211,9 +221,22 @@ def freeze_plan_bundle(
             "target_1_source": row.get("target_1_source"),
             "target_2_source": row.get("target_2_source"),
         }
+        if row.get("strategy_version") == "9.0.0":
+            from marketbase.strategy_v9 import build_exit_contract
+            days = sorted(trading_calendar or [])
+            entry_day = next((d for d in days if d > trade_date), "") if slot == "1530" else trade_date
+            plan.update(strategy_version="9.0.0", entry_mode=row.get("entry_mode"), entry_trade_date=entry_day,
+                        exit_contract=build_exit_contract(entry_day, days),
+                        confirmation_price_source=row.get("confirmation_price_source"))
+            if slot == "1530" and entry_day:
+                plan["valid_until"] = f"{entry_day}T14:50:00+08:00"
+            if plan["exit_contract"]["status"] != "ready":
+                plan["missing_fields"].append("exit_trade_calendar")
         plan["currently_buyable"] = is_currently_buyable(
             plan, {**choice, **row}, decision, decision_at=published_at
         )
+        if row.get("strategy_version") == "9.0.0":
+            plan["buyable_at_publication"] = plan["currently_buyable"]
         if validation_errors:
             state = "计划无效，目标或保护结构不成立"
         elif plan["currently_buyable"]:
@@ -273,6 +296,12 @@ def review_frozen_plans(
         minute_frame["_timestamp"] = _minute_timestamps_utc(minute_frame["timestamp"])
     reviews: list[dict] = []
     reviewed_utc = pd.Timestamp(reviewed_at).tz_convert("UTC")
+    if not minute_frame.empty:
+        minute_frame = minute_frame.loc[completed_minute_mask(minute_frame, reviewed_at)]
+        end_labels = minute_frame.get(
+            "bar_label_semantics", pd.Series(index=minute_frame.index, dtype=object)
+        ).eq(BAR_LABEL_SEMANTICS)
+        minute_frame["_interval_start"] = minute_frame["_timestamp"] - pd.to_timedelta(end_labels.astype(int), unit="min")
     for plan in bundle.get("plans", []):
         if not isinstance(plan, Mapping):
             continue
@@ -294,6 +323,7 @@ def review_frozen_plans(
                 evidence = minute_frame.loc[
                     minute_frame["_code"].eq(code)
                     & minute_frame["_timestamp"].gt(published)
+                    & minute_frame["_interval_start"].ge(published)
                     & minute_frame["_timestamp"].le(reviewed_utc)
                 ].sort_values("_timestamp")
 
@@ -351,6 +381,22 @@ def review_frozen_plans(
             value = evidence.loc[mask, "_timestamp"].iloc[0]
             return value.tz_convert(CN).isoformat()
 
+        # C07：跨轮当前价/评分与首轮前三解耦。历史对象单独接收本轮同股字段，
+        # 每个字段带来源；跌出候选时如实写missing，不补0、不把历史分钟价当新报价。
+        in_current = bool(row)
+        if in_current:
+            current_price = _float(row.get("price"))
+            current_price_source = str(row.get("price_source") or "market_snapshot")
+            current_opportunity = _float(row.get("opportunity_score"))
+            current_execution = _float(row.get("execution_score"))
+        else:
+            current_price, current_price_source = None, "not_in_current_candidates"
+            current_opportunity, current_execution = None, None
+        current_price_as_of = (
+            str(row.get("price_observed_at") or decision.get("observed_at"))
+            if in_current else None
+        )
+
         reviews.append(
             {
                 "plan_id": plan.get("plan_id"),
@@ -361,10 +407,16 @@ def review_frozen_plans(
                 "current_rank": current_ranks.get(code),
                 "rank_change": _rank_change(plan, current_ranks.get(code)),
                 "original_opportunity_score": plan.get("opportunity_score"),
-                "current_opportunity_score": row.get("opportunity_score"),
+                "current_opportunity_score": current_opportunity,
                 "original_execution_score": plan.get("execution_score"),
-                "current_execution_score": row.get("execution_score"),
-                "current_price": row.get("price"),
+                "current_execution_score": current_execution,
+                "current_price": current_price,
+                "current_price_source": current_price_source,
+                "current_price_as_of": current_price_as_of,
+                "current_field_status": (
+                    "available" if current_price is not None
+                    else ("in_current_candidates_but_missing" if in_current else "not_in_current_candidates")
+                ),
                 "reviewed_at": reviewed_at.astimezone(CN).isoformat(),
                 "review_status": status,
                 "review_reason": reason,

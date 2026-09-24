@@ -225,7 +225,7 @@ def _stale_daily_summary(
             if code_str not in unknown_quote_time_codes and code_str not in stale_codes:
                 unknown_quote_time_codes.append(code_str)
 
-    return {
+    summary = {
         "expected_latest_date": trade_date,
         "total_stocks": daily_report.total_count,
         "stale_count": total_stale,
@@ -236,6 +236,11 @@ def _stale_daily_summary(
             for date_str, count in daily_report.latest_date_distribution.items()
             if date_str != trade_date
         },
+        # C10：逐股实际日期，总数可对账
+        "stale_by_code": {
+            code: daily_report.latest_date_by_code.get(code)
+            for code in stale_codes
+        },
         "failed_codes": failed_codes,
         "failed_count": len(failed_codes),
         "short_history_codes": short_history_codes,
@@ -244,6 +249,37 @@ def _stale_daily_summary(
         "unknown_quote_time_codes": unknown_quote_time_codes[:50],
         "unknown_quote_time_codes_truncated": len(unknown_quote_time_codes) > 50,
     }
+    return summary
+
+
+def _snapshot_gap_detail(frame: pd.DataFrame) -> dict[str, object]:
+    """C10：快照字段逐股缺口明细——量比/成交量/流通市值/quote_time分别列清单。
+
+    与日线stale分开：这里是行情快照本身的字段缺失；分母=len(frame)。
+    """
+    detail: dict[str, object] = {"total": 0}
+    if frame is None or frame.empty or "code" not in frame:
+        return detail
+    detail["total"] = len(frame)
+    def _codes_missing(field: str) -> list[str]:
+        if field not in frame:
+            return []
+        values = frame[field]
+        if pd.api.types.is_numeric_dtype(values):
+            missing = values.isna()
+        else:
+            missing = values.isna() | values.astype(str).str.strip().isin({"", "nan", "None", "<NA>"})
+        return sorted(frame.loc[missing, "code"].astype(str).tolist())
+    gaps: dict[str, object] = {}
+    for field in ("volume_ratio", "volume", "circ_mv", "quote_time"):
+        codes = _codes_missing(field)
+        gaps[field] = {
+            "missing_count": len(codes),
+            "codes": codes[:100],
+            "codes_truncated": len(codes) > 100,
+        }
+    detail["field_gaps"] = gaps
+    return detail
 
 
 def _provider_errors(

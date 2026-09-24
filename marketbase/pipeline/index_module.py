@@ -29,6 +29,8 @@ _INDEX_DATA_COLUMNS = [
     "return_5d", "return_10d", "return_20d",
     "intraday_price", "intraday_change_pct", "day_high", "day_low",
     "intraday_amount", "quote_time",
+    # C09：逐指数来源与降级审计——历史数据不可冒充当轮实时。
+    "source", "is_realtime", "failure_reason",
 ]
 
 
@@ -62,7 +64,7 @@ def _run_index_collection(
             return default
 
     # ── 尝试获取实时指数数据 ──
-    intraday_indices = _fetch_index_intraday(emit)
+    intraday_indices, realtime_failure = _fetch_index_intraday(emit)
     if intraday_indices:
         index_intraday_ready = True
 
@@ -114,6 +116,10 @@ def _run_index_collection(
                         "day_low": _safe_float(intraday_row.get("low")),
                         "intraday_amount": _safe_float(intraday_row.get("amount")),
                         "quote_time": intraday_row.get("quote_time", ""),
+                        # C09：来源与实时性标注
+                        "source": "eastmoney_realtime",
+                        "is_realtime": True,
+                        "failure_reason": None,
                     })
                 continue
 
@@ -121,6 +127,12 @@ def _run_index_collection(
             raw = fetch_index_daily_history(code, lookback_days=250, cache_dir=cache_root)
             if len(raw) < 5:
                 emit(f"index collection: {code} ({name}) insufficient data")
+                rows.append({
+                    "code": code, "name": name,
+                    "source": "eastmoney_daily", "is_realtime": False,
+                    "failure_reason": "insufficient_daily_history",
+                    "quote_time": "",
+                })
                 continue
 
             raw = raw.sort_values("date").reset_index(drop=True)
@@ -164,9 +176,19 @@ def _run_index_collection(
                 "day_low": _safe_float(latest.get("low")),
                 "intraday_amount": _safe_float(latest.get("amount")),
                 "quote_time": str(latest.get("date", "")),
+                # C09：历史兜底必须如实标注，不可冒充当轮实时。
+                "source": "eastmoney_daily",
+                "is_realtime": False,
+                "failure_reason": realtime_failure or ("realtime_missing_for_" + code),
             })
         except Exception as exc:
             emit(f"index collection: {code} ({name}) error: {exc}")
+            rows.append({
+                "code": code, "name": name,
+                "source": "eastmoney_daily", "is_realtime": False,
+                "failure_reason": _safe_failure_text(exc),
+                "quote_time": "",
+            })
 
     emit(f"index collection: {len(rows)} indices (intraday_ready={index_intraday_ready})")
     if not rows:
@@ -174,13 +196,18 @@ def _run_index_collection(
     return pd.DataFrame(rows), index_intraday_ready
 
 
+def _safe_failure_text(exc: Exception) -> str:
+    """C09：失败原因进入审计，但不得把内网/密钥细节带进交付文件。"""
+    text = str(exc) or type(exc).__name__
+    return text[:200] if text.strip() else type(exc).__name__
+
+
 def _fetch_index_intraday(
     emit: Callable[[str], None],
-) -> dict[str, dict[str, object]]:
+) -> tuple[dict[str, dict[str, object]], str | None]:
     """从 EastMoney 实时接口获取四大指数的盘中数据.
-    
-    返回 dict: code -> {price, pre_close, open, high, low, change_pct, 
-                        volume, amount, date, quote_time, day_high, day_low}
+
+    返回 (dict: code -> 盘中行, realtime_failure: 全局失败原因或None)。
     """
     from marketbase.snapshot import _eastmoney_get
     from datetime import datetime, timezone, timedelta
@@ -210,7 +237,7 @@ def _fetch_index_intraday(
         items = data.get("data", {}).get("diff", [])
     except Exception as exc:
         emit(f"index intraday fetch failed: {exc}")
-        return {}
+        return {}, _safe_failure_text(exc)
 
     tz_cn = timezone(timedelta(hours=8))
     result: dict[str, dict[str, object]] = {}
@@ -251,4 +278,6 @@ def _fetch_index_intraday(
 
     if result:
         emit(f"index intraday: {len(result)} indices from EastMoney real-time")
-    return result
+        return result, None
+    # 请求成功但没有可用行（空diff/全0价格）：同样记失败原因。
+    return {}, "realtime_response_empty"

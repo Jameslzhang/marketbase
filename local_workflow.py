@@ -500,6 +500,14 @@ def fulfill_request(
 
 def format_decision_result(decision: Mapping) -> str:
     """Render the decision itself so CLI completion cannot hide research results."""
+    def shown(value: object) -> str:
+        return "缺失" if value is None else str(value)
+
+    def price_range(value: object) -> str:
+        item = value if isinstance(value, Mapping) else {}
+        low, high = item.get("low"), item.get("high")
+        return f"{low}-{high}" if low is not None and high is not None else "缺失"
+
     rows = decision.get("research_choices", [])
     plan_bundle = decision.get("plan_bundle")
     plan_bundle = plan_bundle if isinstance(plan_bundle, Mapping) else {}
@@ -519,12 +527,19 @@ def format_decision_result(decision: Mapping) -> str:
              f"研究前三：{'见下表，最多三只' if rows else '未生成'}", "",
              f"数据时点：{decision.get('observed_at', '未知')}；决策时点：{decision.get('decision_at', '未知')}。",
              "", "### 研究观察榜（不可据此直接买入）", "",
-             "|研究排名|股票|快扫旧价→刷新价|刷新时间/来源|机会分|执行分|费后收益风险比|预埋参考区|确认/禁追|未通过条件/状态|",
-             "|---|---|---:|---|---:|---:|---:|---|---|---|"]
+             "|研究排名|股票|快扫旧价→刷新价|刷新时间/来源|日线日期|机会分|执行分|研究收益风险比|刷新价执行收益风险比|预埋参考区|确认/禁追|buyable/阻碍|",
+             "|---|---|---:|---|---|---:|---:|---:|---|---|---|---|"]
     reasons = {"minute_missing": "缺分钟", "vwap_missing": "缺VWAP",
                "execution_score_data_missing": "执行数据不足", "stale_snapshot": "快照过期",
                "closed_session": "已收盘", "global_data_not_ready": "执行证据未就绪",
-               "circ_mv_missing": "缺流通市值"}
+               "circ_mv_missing": "缺流通市值", "industry_sync_missing": "行业同步证据缺失",
+               "market_veto": "大盘否决", "market_breadth_below_threshold": "市场广度未达标",
+               "execution_score_below_threshold": "执行分低于68",
+               "minute_confirmation_pending": "分钟确认待完成",
+               "buy_zone_not_ready": "买区条件未达",
+               "fee_adjusted_rr_below_threshold": "研究收益风险比低于1.5",
+               "execution_fee_adjusted_rr_below_threshold": "刷新价费后收益风险比低于1.5",
+               "non_positive_net_reward": "刷新价费后净收益非正"}
     blockers = []
     market = decision.get("market")
     market = market if isinstance(market, Mapping) else {}
@@ -573,6 +588,12 @@ def format_decision_result(decision: Mapping) -> str:
         lines[5:5] = ["具体阻碍：" + "；".join(blockers), ""]
     minutes_outcome = decision.get("candidate_minutes")
     minutes_outcome = minutes_outcome if isinstance(minutes_outcome, Mapping) else {}
+    refresh_rows = minutes_outcome.get("price_refresh", {})
+    refresh_rows = refresh_rows if isinstance(refresh_rows, Mapping) else {}
+    execution_rr = {
+        str(item.get("code", "")).zfill(6): item
+        for item in refresh_rows.get("per_stock", []) if isinstance(item, Mapping)
+    }
     if minutes_outcome:
         minute_status = str(minutes_outcome.get("status", "未知"))
         refresh = minutes_outcome.get("price_refresh")
@@ -581,7 +602,6 @@ def format_decision_result(decision: Mapping) -> str:
                   if refresh else str(minutes_outcome.get("reason", minutes_outcome.get("error", "")) or "无刷新价"))
         lines[6:6] = [f"候选分钟补采：{minute_status}（{detail}）。", ""]
     for r in rows:
-        why = "、".join(reasons.get(code, code) for code in r.get("reason_codes", [])) or r.get("execution_status", "待核验")
         score = r.get("execution_score")
         frozen_plan = plan_by_code.get(str(r.get("code", "")).zfill(6), {})
         reference = r.get("research_reference")
@@ -603,23 +623,36 @@ def format_decision_result(decision: Mapping) -> str:
         scan_price = r.get("scan_price")
         price_display = f"{scan_price}→{r.get('price')}" if scan_price is not None else str(r.get("price"))
         price_evidence = f"{r.get('price_observed_at', '缺失')} / {r.get('price_source', '快照')}"
+        refreshed = execution_rr.get(str(r.get("code", "")).zfill(6), {})
+        rr = refreshed.get("execution_fee_adjusted_rr")
+        rr_text = shown(rr) if rr is not None else shown(refreshed.get("execution_fee_adjusted_rr_reason"))
+        why_parts = [reasons.get(code, code) for code in r.get("reason_codes", [])]
+        if r.get("buyable") is not True:
+            if isinstance(score, (int, float)) and score < 68:
+                why_parts.append("执行分低于68")
+            if isinstance(r.get("price"), (int, float)) and isinstance(buy_high, (int, float)) and r["price"] > buy_high:
+                why_parts.append("当前价高于参考买区")
+            if frozen_plan and frozen_plan.get("confirmation_price") is None:
+                why_parts.append("确认价未生成")
+            if isinstance(rr, (int, float)) and rr < 1.5:
+                why_parts.append("刷新价费后收益风险比低于1.5")
+            elif refreshed.get("execution_fee_adjusted_rr_reason"):
+                reason = str(refreshed["execution_fee_adjusted_rr_reason"])
+                why_parts.append(reasons.get(reason, reason))
+        why = "、".join(dict.fromkeys(why_parts)) or r.get("execution_status", "待核验")
         lines.append(
             f"|{r.get('rank')}|{r.get('name')}（{r.get('code')}）|{price_display}|{price_evidence}|"
-            f"{r.get('opportunity_score')}|{score if score is not None else '缺失'}|"
-            f"{r.get('fee_adjusted_rr', '缺失')}|{planned_zone}|{confirm_text}|{why}|"
+            f"{shown(r.get('daily_reference_date'))}|{r.get('opportunity_score')}|{shown(score)}|"
+            f"{shown(r.get('fee_adjusted_rr'))}|{rr_text}|{planned_zone}|{confirm_text}|"
+            f"buyable={str(r.get('buyable') is True).lower()}；{why}|"
         )
     if plans:
         lines.extend([
             "", f"### 版本化条件计划（plan_status={decision.get('plan_status', plan_bundle.get('plan_status', '未知'))}）", "",
             "以下价格均直接来自本轮保存的版本化计划；参考买区不等于可直接挂单。",
-            "", "|计划编号|首次发布时间|股票与快照|参考买区|确认条件/确认价|禁追线|保护位|第一目标区|第二目标区|有效期|当前状态|失效条件/缺口|",
+            "", "|计划编号|首次发布时间|股票与快照|参考买区|确认条件/确认价|禁追线|保护位|第一目标区/来源|第二目标区/来源|有效期|当前状态/buyable|失效条件/校验/缺口|",
             "|---|---|---|---|---|---:|---:|---|---|---|---|---|",
         ])
-
-        def price_range(value: object) -> str:
-            item = value if isinstance(value, Mapping) else {}
-            low, high = item.get("low"), item.get("high")
-            return f"{low}-{high}" if low is not None and high is not None else "缺失"
 
         for plan in plans:
             confirm = plan.get("confirmation_price")
@@ -632,36 +665,92 @@ def format_decision_result(decision: Mapping) -> str:
             if missing:
                 invalidation += f"；缺口：{missing}"
             errors = plan.get("validation_errors", [])
+            invalidation += f"；validation_errors={errors}"
             if errors:
                 invalidation += "；结构错误：" + "、".join(errors)
             if plan.get("target_rule_version") == "nearest_resistance_v1":
-                invalidation += f"；目标依据：{plan.get('target_1_source')}/{plan.get('target_2_source')}；第二目标仅突破第一压力后观察，不承诺达到"
-            invalidation += "；参考买区为ATR模型区间，触价不等于可买；若反弹走弱，不以等待第二目标代替退出评估"
-            state = "当前可以买" if plan.get("currently_buyable") is True else plan.get("publication_state", "等待确认")
+                invalidation += "；第二目标仅突破第一压力后观察，不承诺达到"
+            invalidation += "；参考买区以计划标注的模型及来源为准，触价不等于可买；若反弹走弱，不以等待第二目标代替退出评估"
+            state = ("计划无效" if errors else "当前可以买" if plan.get("currently_buyable") is True
+                     else f"{plan.get('publication_state', '等待确认')}（当前不可买）")
             stock = f"{plan.get('name')}（{plan.get('code')}）@{plan.get('snapshot_price')} / {plan.get('snapshot_time')}"
             lines.append(
                 f"|{plan.get('plan_id')}|{plan.get('first_published_at')}|{stock}|{price_range(plan.get('buy_zone'))}|"
                 f"{confirm_text}|{plan.get('no_chase_price', '缺失')}|{plan.get('protection_price', '缺失')}|"
-                f"{price_range(plan.get('target_1'))}|{price_range(plan.get('target_2'))}|{plan.get('valid_until', '缺失')}|"
-                f"{state}|{invalidation}|"
+                f"{price_range(plan.get('target_1'))} / {shown(plan.get('target_1_source'))}|"
+                f"{price_range(plan.get('target_2'))} / {shown(plan.get('target_2_source'))}|"
+                f"{plan.get('valid_until', '缺失')}|{state}；buyable={str(plan.get('currently_buyable') is True).lower()}|{invalidation}|"
             )
     reviews = [review for review in decision.get("prior_plan_reviews", []) if isinstance(review, Mapping)]
     if reviews:
-        prior_slot = str(decision.get("prior_plan_slot") or "此前")
-        lines.extend([
-            "", f"### {prior_slot}冻结计划逐只复核", "",
-            "|原计划|股票|排名变化|机会分变化|执行分变化|当前价|复核结论|具体原因|",
-            "|---|---|---|---|---|---:|---|---|",
-        ])
+        current_by_code = {str(plan.get("code", "")).zfill(6): plan for plan in plans}
+        def review_slot(review: Mapping) -> str:
+            frozen = review.get("frozen_plan")
+            slot = frozen.get("slot") if isinstance(frozen, Mapping) else None
+            return str(slot or str(review.get("plan_id", "")).split("-")[3]) if review.get("plan_id") else "此前"
+
+        slot_order: list[str] = []
         for review in reviews:
-            lines.append(
-                f"|{review.get('plan_id')}|{review.get('name')}（{review.get('code')}）|{review.get('rank_change')}|"
-                f"{review.get('original_opportunity_score')}→{review.get('current_opportunity_score')}|"
-                f"{review.get('original_execution_score')}→{review.get('current_execution_score')}|"
-                f"{review.get('current_price')}|{review.get('review_status')}|{review.get('review_reason')}|"
-            )
+            slot = review_slot(review)
+            if slot not in slot_order:
+                slot_order.append(slot)
+        slot_order.sort(key=lambda slot: (slot != "1130", slot))
+        for slot in slot_order:
+            lines.extend(["", f"### {slot[:2]}:{slot[2:]}冻结计划逐只复核" if slot.isdigit() and len(slot) == 4
+                          else f"### {slot}冻结计划逐只复核", ""])
+            for review in reviews:
+                frozen = review.get("frozen_plan")
+                frozen = frozen if isinstance(frozen, Mapping) else {}
+                if review_slot(review) != slot:
+                    continue
+                code = str(review.get("code", "")).zfill(6)
+                current = current_by_code.get(code)
+                current = current if isinstance(current, Mapping) else {}
+                evidence = review.get("evidence_range")
+                evidence = evidence if isinstance(evidence, Mapping) else {}
+                price = (f"{shown(review.get('current_price'))} / {shown(review.get('current_price_as_of'))} / "
+                         f"{shown(review.get('current_price_source'))}")
+                old_targets = (f"{price_range(frozen.get('target_1'))} / {shown(frozen.get('target_1_source'))}；"
+                               f"{price_range(frozen.get('target_2'))} / {shown(frozen.get('target_2_source'))}")
+                new_targets = (f"{price_range(current.get('target_1'))} / {shown(current.get('target_1_source'))}；"
+                               f"{price_range(current.get('target_2'))} / {shown(current.get('target_2_source'))}")
+                source_age = review.get("source_snapshot_age_seconds")
+                source_issue = ("；报价过期" if isinstance(source_age, (int, float)) and source_age > 120
+                                else "；时间戳领先/异常" if isinstance(source_age, (int, float)) and source_age < -30
+                                else "")
+                lines.extend([
+                    f"- {review.get('name')}（{code}）：{review.get('plan_id')} → {current.get('plan_id', '本轮未生成新计划')}；"
+                    f"{review.get('rank_change')}，机会分 {shown(review.get('original_opportunity_score'))}→{shown(review.get('current_opportunity_score'))}，"
+                    f"执行分 {shown(review.get('original_execution_score'))}→{shown(review.get('current_execution_score'))}；"
+                    f"结论：{shown(review.get('review_status'))}，buyable={str(review.get('currently_buyable') is True).lower()}。",
+                    f"  原计划：首次发布 {shown(frozen.get('first_published_at'))}；快照 {shown(frozen.get('snapshot_price'))} / {shown(frozen.get('snapshot_time'))}；"
+                    f"买区 {price_range(frozen.get('buy_zone'))}，确认 {shown(frozen.get('confirmation_price'))}（{shown(frozen.get('confirmation_condition'))}），"
+                    f"禁追 {shown(frozen.get('no_chase_price'))}，保护 {shown(frozen.get('protection_price'))}；"
+                    f"目标一/二 {old_targets}；有效期 {shown(frozen.get('valid_until'))}。",
+                    (f"  原轮状态：{shown(review.get('source_execution_status'))}；决策 {shown(review.get('source_decision_at'))}，"
+                     f"报价观测 {shown(review.get('source_observed_at'))}，报价年龄 {shown(source_age)}秒{source_issue}。"
+                     if review.get("source_execution_status") is not None else "  原轮状态：未生成或未保存。"),
+                    f"  本轮：刷新价 {price}；新买区 {price_range(current.get('buy_zone'))}，禁追 {shown(current.get('no_chase_price'))}，"
+                    f"保护 {shown(current.get('protection_price'))}；目标一/二 {new_targets}；"
+                    f"确认 {shown(current.get('confirmation_price'))}；新计划有效期 {shown(current.get('valid_until'))}。",
+                    f"  分钟证据：{shown(evidence.get('start'))}–{shown(evidence.get('end'))}，{shown(evidence.get('bars'))}根；"
+                    f"首次进入原买区 {shown(review.get('touched_at'))}，越过原禁追线 {shown(review.get('no_chase_breached_at'))}，"
+                    f"确认价触及 {shown(review.get('confirmation_price_touched_at'))}；原因：{shown(review.get('review_reason'))}。",
+                ])
     lines.extend(["", "研究排序不等于买入建议；快照过期时仅供原时点研究。",
-                  f"研究状态：{decision.get('research_status', '未知')}；执行状态：{decision.get('execution_status', '未知')}；程序状态：{decision.get('pipeline_status', '未知')}。"])
+                  f"research_status={decision.get('research_status', '未生成')}；execution_status={decision.get('execution_status', '未生成')}；"
+                  f"pipeline_status={decision.get('pipeline_status', '未生成')}；plan_status={decision.get('plan_status', plan_bundle.get('plan_status', '未生成'))}；"
+                  f"only_choose_one={decision.get('only_choose_one') or 'null'}。",
+                  f"最近完整日线参考日：{shown((market.get('previous_trading_date')))}；"
+                  f"报价年龄：{shown(decision.get('snapshot_age_seconds'))}秒。"])
+    lines.append(f"策略版本：{decision.get('strategy_version', '未标注')}；入场及退出以冻结计划为准。")
+    for frozen in plan_bundle.get("plans", []):
+        if frozen.get("strategy_version") == "9.0.0":
+            contract = frozen.get("exit_contract", {})
+            lines.append(f"入场模型：{frozen.get('name')} {frozen.get('entry_mode')}；确认来源 {frozen.get('confirmation_price_source')}；次一交易日退出复核 {contract.get('time_exit_at')}（仅实际成交后适用）。")
+    if decision.get("next_session_review"):
+        from marketbase.next_session_review import render_exit_review
+        lines.extend(render_exit_review(decision["next_session_review"]))
     return "\n".join(lines)
 
 

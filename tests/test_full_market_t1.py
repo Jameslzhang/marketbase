@@ -607,15 +607,16 @@ def test_v4_research_prefers_valid_watch_then_opportunity_not_raw_execution_scor
 
 
 def _minute_rows():
+    # 腾讯分钟量纲约定：volume=手、amount=元（生产数据实测）。amount=close*volume*100。
     return pd.DataFrame(
         [
-            {"time": "13:39", "close": 10.00, "volume": 100.0, "amount": 1000.0, "named_pivot": 10.02},
-            {"time": "13:40", "close": 10.01, "volume": 100.0, "amount": 1001.0, "named_pivot": 10.02},
-            {"time": "13:41", "close": 10.02, "volume": 100.0, "amount": 1002.0, "named_pivot": 10.02},
-            {"time": "13:42", "close": 10.11, "volume": 90.0, "amount": 909.9, "named_pivot": 10.02},
-            {"time": "13:43", "close": 10.13, "volume": 85.0, "amount": 861.05, "named_pivot": 10.02},
-            {"time": "13:44", "close": 10.15, "volume": 85.0, "amount": 862.75, "named_pivot": 10.02},
-            {"time": "13:45", "close": 9.80, "volume": 500.0, "amount": 4900.0, "named_pivot": 10.50},
+            {"time": "13:39", "close": 10.00, "volume": 100.0, "amount": 100000.0, "volume_unit": "hand", "named_pivot": 10.02},
+            {"time": "13:40", "close": 10.01, "volume": 100.0, "amount": 100100.0, "volume_unit": "hand", "named_pivot": 10.02},
+            {"time": "13:41", "close": 10.02, "volume": 100.0, "amount": 100200.0, "volume_unit": "hand", "named_pivot": 10.02},
+            {"time": "13:42", "close": 10.11, "volume": 90.0, "amount": 90990.0, "volume_unit": "hand", "named_pivot": 10.02},
+            {"time": "13:43", "close": 10.13, "volume": 85.0, "amount": 86105.0, "volume_unit": "hand", "named_pivot": 10.02},
+            {"time": "13:44", "close": 10.15, "volume": 85.0, "amount": 86275.0, "volume_unit": "hand", "named_pivot": 10.02},
+            {"time": "13:45", "close": 9.80, "volume": 500.0, "amount": 490000.0, "volume_unit": "hand", "named_pivot": 10.50},
         ]
     )
 
@@ -877,8 +878,9 @@ def test_build_minute_evidence_confirms_with_completed_minutes_only():
     assert evidence["activity_non_contracting"] is True
     assert evidence["reason_codes"] == []
     assert evidence["named_pivot"] == pytest.approx(10.02)
-    assert evidence["vwap"] == pytest.approx(round((5636.7 / 560.0), 4))
-    assert evidence["afternoon_vwap"] == pytest.approx(round((5636.7 / 560.0), 4))
+    # amount(元)/volume(股=手×100)：563670/56000 = 10.0655，量级与股价一致。
+    assert evidence["vwap"] == pytest.approx(round((563670.0 / 56000.0), 4))
+    assert evidence["afternoon_vwap"] == pytest.approx(round((563670.0 / 56000.0), 4))
 
 
 def test_build_minute_evidence_excludes_current_unfinished_minute():
@@ -903,7 +905,8 @@ def test_build_minute_evidence_accepts_timestamp_column_for_completed_minute_loo
                     "timestamp": f"2026-09-03T{label}:00+08:00",
                     "close": close,
                     "volume": volume,
-                    "amount": round(close * volume, 2),
+                    "amount": round(close * volume * 100, 2),
+                    "volume_unit": "hand",
                     "named_pivot": 10.02,
                 }
                 for label, close, volume in (
@@ -1594,6 +1597,8 @@ def test_orchestrate_full_market_t1_accepts_timestamp_only_intraday_fixture(tmp_
             "timestamp": f"2026-09-03T{label}:00+08:00",
             "close": close,
             "volume": volume,
+            # C01：amount=close*volume即volume已是股，显式声明避免被当作手数。
+            "volume_unit": "share",
             "amount": round(close * volume, 2),
             "named_pivot": 44.8,
         }

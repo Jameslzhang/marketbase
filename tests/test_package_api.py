@@ -10,6 +10,15 @@ OBJECTIVE_EXPORTS = {
     "DataRequest",
     "DailyCollectionReport",
     "DailyProgressEvent",
+    # C08前置漂移修复：4b5f4a6已将客观数据提供者合同加入公开API，
+    # 白名单同步补齐（均为事实层接口，不含策略决策）。
+    "DailyContext",
+    "FrozenSnapshot",
+    "MarketContext",
+    "MinuteContext",
+    "ObjectiveDataProvider",
+    "ProviderType",
+    "TradePlan",
     "MarketCollectionResult",
     "__version__",
     "acquire_live_snapshot",

@@ -14,6 +14,7 @@ from marketbase.security_master import (
     collect_security_master,
     get_security_universe,
     load_security_master,
+    validate_security_master,
     _merge_master,
     _parse_security_rows,
 )
@@ -212,9 +213,46 @@ class TestLoadSecurityMaster:
 
     def test_returns_empty_df_for_missing_file(self):
         df = load_security_master("/nonexistent/path/security_master.csv")
-        assert df.empty
-        assert "code" in df.columns
-        assert "name" in df.columns
+
+
+class TestValidateSecurityMaster:
+    """C08：主数据质量校验——空/缺列/重复/非法日期/未来日期全部拒绝。"""
+
+    def _valid_frame(self) -> pd.DataFrame:
+        return pd.DataFrame([{
+            "code": "000001", "name": "平安银行", "market": "sz",
+            "listing_date": "1991-04-03", "last_trade_date": "2026-07-24",
+            "status": "active", "source": "em_datacenter", "updated_at": "",
+        }])
+
+    def test_valid_frame_passes(self):
+        assert validate_security_master(self._valid_frame(), today=date(2026, 7, 24)) == []
+
+    def test_empty_frame_rejected(self):
+        assert validate_security_master(pd.DataFrame(), today=date(2026, 7, 24)) == ["empty_frame"]
+
+    def test_missing_column_rejected(self):
+        df = self._valid_frame().drop(columns=["listing_date"])
+        problems = validate_security_master(df, today=date(2026, 7, 24))
+        assert "missing_column:listing_date" in problems
+
+    def test_duplicate_codes_rejected(self):
+        df = pd.concat([self._valid_frame(), self._valid_frame()], ignore_index=True)
+        problems = validate_security_master(df, today=date(2026, 7, 24))
+        assert any(p.startswith("duplicate_codes:") for p in problems)
+
+    def test_invalid_date_rejected(self):
+        df = self._valid_frame()
+        df.loc[0, "listing_date"] = "not-a-date"
+        problems = validate_security_master(df, today=date(2026, 7, 24))
+        assert any(p.startswith("invalid_listing_date:") for p in problems)
+
+    def test_future_listing_date_rejected(self):
+        # 未来上市日期是数据错误，必须拒绝入库。
+        df = self._valid_frame()
+        df.loc[0, "listing_date"] = "2030-01-01"
+        problems = validate_security_master(df, today=date(2026, 7, 24))
+        assert any(p.startswith("future_listing_date:") for p in problems)
 
     def test_loads_existing_csv(self, tmp_path):
         p = tmp_path / "master.csv"

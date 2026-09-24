@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
@@ -108,12 +109,66 @@ def collect_security_master(
         except Exception as exc:
             logger.warning("security master: could not read existing cache: %s", exc)
 
-    # Save
+    # C08：写盘前质量校验——非空、代码唯一、字段齐全、上市日期合法。
+    # 不合格拒绝保存，避免半写/脏数据被视为成功的主数据。
+    problems = validate_security_master(df_new, today=today)
+    if problems:
+        raise RuntimeError("security master: quality validation failed: " + "; ".join(problems))
+
+    # Save（临时文件+原子替换，防止半写文件被当作有效主数据）
     out.parent.mkdir(parents=True, exist_ok=True)
-    df_new.to_csv(out, index=False, encoding="utf-8")
+    tmp_path = out.with_suffix(".csv.tmp")
+    df_new.to_csv(tmp_path, index=False, encoding="utf-8")
+    os.replace(tmp_path, out)
     logger.info("security master: saved %d stocks to %s", len(df_new), out)
 
     return df_new
+
+
+REQUIRED_MASTER_COLUMNS = ("code", "name", "market", "listing_date", "last_trade_date", "status")
+
+
+def validate_security_master(df: pd.DataFrame, *, today: date | None = None) -> list[str]:
+    """C08：主数据质量校验。返回问题清单，空列表表示通过。
+
+    校验：非空、必需列齐全、代码唯一且为6位数字、上市日期合法且不得晚于今天。
+    未来上市日期是数据错误，拒绝入库。
+    """
+    problems: list[str] = []
+    if df is None or df.empty:
+        return ["empty_frame"]
+    for column in REQUIRED_MASTER_COLUMNS:
+        if column not in df.columns:
+            problems.append(f"missing_column:{column}")
+    if problems:
+        return problems
+    codes = df["code"].astype(str).str.zfill(6)
+    if codes.duplicated().any():
+        problems.append(f"duplicate_codes:{int(codes.duplicated().sum())}")
+    bad_codes = int((~codes.str.fullmatch(r"\d{6}")).sum())
+    if bad_codes:
+        problems.append(f"invalid_code_format:{bad_codes}")
+    blank_listing = int(df["listing_date"].astype(str).str.strip().eq("").sum())
+    if blank_listing:
+        problems.append(f"blank_listing_date:{blank_listing}")
+    reference = today or date.today()
+    future_dates = 0
+    invalid_dates = 0
+    for value in df["listing_date"].astype(str).str.strip():
+        if not value:
+            continue
+        try:
+            listing = date.fromisoformat(value[:10])
+        except ValueError:
+            invalid_dates += 1
+            continue
+        if listing > reference:
+            future_dates += 1
+    if invalid_dates:
+        problems.append(f"invalid_listing_date:{invalid_dates}")
+    if future_dates:
+        problems.append(f"future_listing_date:{future_dates}")
+    return problems
 
 
 def load_security_master(

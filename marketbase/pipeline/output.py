@@ -38,6 +38,7 @@ from marketbase.pipeline.quality import (
     _compute_minute_quality,
     _quality_status,
     _stale_daily_summary,
+    _snapshot_gap_detail,
     _provider_errors,
     _apply_degradation_flags,
     _effective_daily_date,
@@ -108,6 +109,8 @@ def _write_outputs_and_manifest(
         index_df = pd.DataFrame(columns=["code", "name", "date", "close"])
         _emit("index collection: 0 indices (all failed)")
     _write_csv_atomic(run_dir / "index_data.csv", index_df)
+    # C09：逐指数降级审计——历史兜底不可冒充当轮实时，失败原因逐指数可见。
+    index_degradation = _index_degradation_audit(index_df, index_intraday_ready)
 
     # 行业聚合
     industry_df = _run_industry_aggregation(frame, indicators_df_sorted, _emit)
@@ -241,6 +244,10 @@ def _write_outputs_and_manifest(
         "classification": _json_value(classification_audit),
         "intraday_minutes": intraday_minutes_audit or {"status": "not_requested"},
         "stale_daily": stale_summary,
+        # C09：指数逐指数来源/实时性/失败原因
+        "index_degradation": index_degradation,
+        # C10：快照字段逐股缺口明细（量比/成交量/流通市值/quote_time）
+        "snapshot_gap_detail": _snapshot_gap_detail(frame),
         "generated_at": observed_at.isoformat(),
         "collection_started_at": collection_started_at,
         "collection_completed_at": collection_completed_at,
@@ -409,6 +416,29 @@ def _indicator_has_value(entry: dict[str, object], fields: tuple[str, ...]) -> b
         if val is not None and not (isinstance(val, float) and math.isnan(val)):
             return True
     return False
+
+
+def _index_degradation_audit(index_df: pd.DataFrame, index_intraday_ready: bool) -> dict[str, object]:
+    """C09：逐指数来源/实时性/失败原因审计。
+
+    历史日线兜底如实标注 is_realtime=False，不冒充当轮实时。
+    """
+    per_index: list[dict[str, object]] = []
+    if isinstance(index_df, pd.DataFrame) and not index_df.empty and "code" in index_df.columns:
+        for row in index_df.to_dict(orient="records"):
+            per_index.append({
+                "code": str(row.get("code", "")),
+                "source": str(row.get("source", "") or "unknown"),
+                "quote_time": str(row.get("quote_time", "") or ""),
+                "is_realtime": bool(row.get("is_realtime", False)),
+                "failure_reason": row.get("failure_reason"),
+            })
+    return {
+        "index_intraday_ready": bool(index_intraday_ready),
+        "realtime_count": sum(1 for item in per_index if item["is_realtime"]),
+        "total": len(per_index),
+        "per_index": per_index,
+    }
 
 
 # ── FIELDS.md 字段文档 ─────────────────────────────────────────────────

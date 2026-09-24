@@ -715,6 +715,11 @@ def calc_tail_risk(row):
     return tags
 
 
+def calc_entry_zones(row) -> pd.Series:
+    from marketbase.strategy_v9 import build_entry_plan
+    return pd.Series(build_entry_plan(row))
+
+
 def calc_zones(row) -> pd.Series:
     price = row["price"]
     atr = row.get("atr14", price * 0.02)
@@ -1046,12 +1051,15 @@ def main() -> int:
     df["industry_research_eligible"] = df["industry"].map(
         lambda name: industry_research_eligible(name, industry_context, market_median)).astype(bool)
     if not df.empty:
-        df = pd.concat([df, df.apply(calc_zones, axis=1)], axis=1)
+        df = pd.concat([df, df.apply(calc_entry_zones, axis=1)], axis=1)
 
     candidates = df[
         (df["opportunity_score"] >= min_score)
         & df["industry_research_eligible"]
     ].sort_values("opportunity_score", ascending=False)
+    from marketbase.strategy_v9 import entry_priority
+    if not candidates.empty:
+        candidates = candidates.loc[sorted(candidates.index, key=lambda i: entry_priority(candidates.loc[i].to_dict()), reverse=True)]
     production_candidates = candidates[pd.to_numeric(candidates["price"], errors="coerce") >= 50]
     official = production_candidates[
         (production_candidates["opportunity_score"] >= 55) & (production_candidates["tail_risk_count"] == 0)
@@ -1068,7 +1076,7 @@ def main() -> int:
     fast_dir = args.data_root / "cache" / "fast"
     fast_dir.mkdir(parents=True, exist_ok=True)
     csv_path = fast_dir / f"scan_result_{observed_at.strftime('%Y%m%d')}_{observed_at.strftime('%H%M')}.csv"
-    output_cols = ["code", "name", "market", "price", "change_pct", "volume_ratio", "turnover_rate",
+    output_cols = ["strategy_version", "entry_mode", "confirm_price", "confirmation_price_source", "entry_economics_ready", "entry_in_zone", "entry_distance_atr", "code", "name", "market", "price", "change_pct", "volume_ratio", "turnover_rate",
                    "amount", "circ_mv", "industry", "industry_chg", "concepts",
                    "opportunity_score", "tail_risk_count",
                    "buy_low", "buy_high", "chase_line", "protect",
@@ -1158,7 +1166,7 @@ def main() -> int:
         market_rows=initial,
         funnel=funnel_counts,
     )
-    candidate_union["selection_rule_version"] = "research_discovery_v4"
+    candidate_union["selection_rule_version"] = "research_discovery_v9"
     candidate_union["market_context"] = {**market_context, "scope": "full_market_before_selection"}
     write_candidate_union(candidate_union, candidate_union_path)
     log(f"候选并集: {candidate_union_path}")

@@ -12,11 +12,97 @@ import pandas as pd
 
 from marketbase.scheduled_workflow import CN, ROOT, _save, preflight, run_stage
 from marketbase.intraday_collector import collect_intraday_minutes
+from marketbase.minute_time import completed_minute_mask
 from marketbase.plan_lifecycle import (
     _minute_timestamps_utc,  # pyright: ignore[reportPrivateUsage]
     freeze_plan_bundle,
     review_frozen_plans,
 )
+from strategies.full_market_t1 import compute_execution_fee_adjusted_rr
+
+
+def _first_number(*values: object) -> float | None:
+    """返回第一个可解析为有限正数的值，否则None。"""
+    for value in values:
+        try:
+            number = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if number > 0 and number == number:  # 排除NaN
+            return number
+    return None
+
+
+def _load_prior_plan_bundles(
+    data_root: Path, trade_date: str, *, before_run: Path,
+    source_slots: tuple[str, ...],
+) -> list[dict[str, object]]:
+    """Load every published same-day frozen bundle for the source slots.
+
+    C06：同阶段可能存在多个已发布版本（如1015补跑覆盖0945后又发布自己的
+    1130版）。复核必须合并全部版本并按 plan_id 保留首次发布的那份，
+    新版本显式 supersedes 而不覆盖首次价格。
+    """
+    day = data_root / "scheduled" / trade_date
+    if not day.exists():
+        return []
+    bundles: list[tuple[str, dict[str, object]]] = []
+    for path in sorted(day.iterdir(), key=lambda item: item.name):
+        if not path.is_dir() or path == before_run:
+            continue
+        if not any(path.name.startswith(f"{slot}_") for slot in source_slots):
+            continue
+        plan_path = path / "plan.json"
+        if not plan_path.is_file():
+            continue
+        try:
+            payload = json.loads(plan_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if payload.get("trade_date") != trade_date:
+            continue
+        # 实际路径优先于bundle自报source_path（手工构造的bundle可能缺该键）。
+        payload["source_path"] = str(plan_path)
+        bundles.append((str(plan_path), payload))
+    if not bundles:
+        return []
+    # 按 plan_id 保留首次发布版本：目录序即发布序（目录名含HHMMSS）。
+    # 注意：同plan_id跨bundle时，取目录序最早的bundle，保证首次发布胜出。
+    first_by_plan_id: dict[str, dict[str, object]] = {}
+    order: list[str] = []
+    for plan_path, bundle in bundles:
+        for plan in bundle.get("plans", []):
+            if not isinstance(plan, Mapping):
+                continue
+            plan_id = str(plan.get("plan_id", "") or "")
+            if not plan_id:
+                continue
+            if plan_id not in first_by_plan_id:
+                first_by_plan_id[plan_id] = bundle
+                order.append(plan_id)
+    kept_bundles: list[dict[str, object]] = []
+    seen_paths: set[str] = set()
+    for plan_id in order:
+        bundle = first_by_plan_id[plan_id]
+        path_key = str(bundle.get("source_path", ""))
+        if path_key not in seen_paths:
+            seen_paths.add(path_key)
+            kept_bundles.append(bundle)
+    # bundle内计划去重：保留first_published_at最早的plan，其余标superseded。
+    for bundle in kept_bundles:
+        plans = [p for p in bundle.get("plans", []) if isinstance(p, Mapping)]
+        deduped: list[dict[str, object]] = []
+        seen_ids: set[str] = set()
+        for plan in plans:
+            plan_id = str(plan.get("plan_id", "") or "")
+            if plan_id and plan_id not in seen_ids:
+                seen_ids.add(plan_id)
+                deduped.append(dict(plan))
+        superseded = len(plans) - len(deduped)
+        bundle["plans"] = deduped
+        if superseded:
+            bundle["superseded_plan_count"] = superseded
+    return kept_bundles
 
 
 def _find_prior_plans(
@@ -181,23 +267,84 @@ def _backfill_review_minutes(
         return review_minutes, audit
 
 
-def _candidate_codes(candidate_path: Path, *, limit: int = 12) -> list[str]:
-    """Keep minute requests bounded and limited to the already-selected leaders."""
+CANDIDATE_MINUTE_BUDGET = 12
+
+
+def _frozen_plan_codes(
+    data_root: Path | None, trade_date: str | None, *, before_run: Path,
+) -> set[str]:
+    """Codes already holding a frozen plan today — minute-budget first priority.
+
+    C04：历史冻结对象不因跌出本轮前三丢失。找不到冻结计划时返回空集，
+    退化为纯扫描位次排序，不影响首次运行。
+    """
+    if data_root is None or trade_date is None:
+        return set()
+    try:
+        plans = _find_prior_plans(data_root, str(trade_date), before_run=before_run)
+    except OSError:
+        return set()
+    codes: set[str] = set()
+    for path in plans:
+        try:
+            bundle = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for plan in bundle.get("plans", []):
+            if not isinstance(plan, Mapping):
+                continue
+            code = str(plan.get("code", "")).strip().zfill(6)
+            if len(code) == 6 and code.isdigit():
+                codes.add(code)
+    return codes
+
+
+def _candidate_requests(
+    candidate_path: Path, *, limit: int = CANDIDATE_MINUTE_BUDGET,
+    priority_codes: set[str] | None = None,
+) -> tuple[list[str], list[dict[str, object]]]:
+    """Bounded candidate-minute requests with auditable priority triage.
+
+    返回（请求数组, 全候选分类数组）。超出预算的候选标记
+    not_requested_due_to_budget——这是预算决策，不是供应商失败；
+    历史冻结对象即使跌出本轮前三也保留请求资格。
+    """
     payload = json.loads(candidate_path.read_text(encoding="utf-8"))
-    codes: list[str] = []
-    for row in payload.get("candidates", []):
+    rows = payload.get("candidates", [])
+    if not isinstance(rows, list):
+        raise ValueError("candidate payload candidates must be a list")
+    ranked: list[tuple[int, str]] = []
+    skipped: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for position, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
         code = str(row.get("code", "")).strip().zfill(6)
-        if len(code) == 6 and code.isdigit() and code not in codes:
-            codes.append(code)
-        if len(codes) >= limit:
-            break
+        if len(code) != 6 or not code.isdigit() or code in seen:
+            continue
+        seen.add(code)
+        # 优先级：历史冻结对象 > 扫描位次。冻结对象跌出前三仍排在预算内。
+        priority = 0 if priority_codes and code in priority_codes else position + 1
+        ranked.append((priority, code))
+    ranked.sort()
+    requested = [code for _, code in ranked[:limit]]
+    for priority, code in ranked[limit:]:
+        skipped.append({
+            "code": code, "status": "not_requested_due_to_budget",
+            "priority": priority, "requested": False,
+        })
+    return requested, skipped
+
+
+def _candidate_codes(candidate_path: Path, *, limit: int = CANDIDATE_MINUTE_BUDGET) -> list[str]:
+    """Keep minute requests bounded and limited to the already-selected leaders."""
+    codes, _ = _candidate_requests(candidate_path, limit=limit)
     return codes
 
 
 def _refresh_candidate_prices(
     candidate_path: Path, minute_path: Path, *, decision_at: datetime | None = None,
+    budget_skipped: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     """Replace scan-time candidate prices with the newest collected minute close.
 
@@ -205,15 +352,19 @@ def _refresh_candidate_prices(
     collection, otherwise a stock can leave its buy zone while the pipeline is
     still preparing the report.
 
-    实测（2026-09-22，600345）：腾讯分钟标签是区间起点且实时更新，标签 N 的
-    close 在 N+1 分钟开始前持续变化。区间结束条件为下一分钟开始
-    （timestamp + 1min <= 决策时刻），只有结束的bar才能作为执行报价。
+    使用逐行声明的标签语义判断完成边界；旧文件无声明时保守等到下一分钟。
+    采集时尚未结束的bar不会因晚些读取而自动成为已完成报价。
     逐股过滤：一只股的新鲜报价不为其他股票背书。
     """
     payload = json.loads(candidate_path.read_text(encoding="utf-8"))
     rows = payload.get("candidates", [])
     if not isinstance(rows, list):
         raise ValueError("candidate payload candidates must be a list")
+    skipped_codes = {
+        str(item.get("code", "")).zfill(6)
+        for item in (budget_skipped or [])
+        if isinstance(item, dict)
+    }
 
     minutes = pd.read_parquet(minute_path)
     required = {"code", "timestamp", "close"}
@@ -222,8 +373,9 @@ def _refresh_candidate_prices(
             "status": "no_usable_prices",
             "updated_codes": [],
             "missing_codes": _candidate_codes(candidate_path),
+            "not_requested_codes": sorted(skipped_codes),
         }
-    working = minutes.loc[:, ["code", "timestamp", "close"]].copy()
+    working = minutes.copy()
     working["code"] = working["code"].astype(str).str.replace(r"\.0$", "", regex=True).str.zfill(6)
     working["timestamp"] = pd.to_datetime(working["timestamp"], errors="coerce")
     if working["timestamp"].dt.tz is None:
@@ -235,21 +387,28 @@ def _refresh_candidate_prices(
     working = working.dropna(subset=["timestamp", "close"])
     working = working[working["close"].gt(0)].sort_values("timestamp")
     if decision_at is not None:
-        # 腾讯标签是区间起点且实时更新：区间结束条件是下一分钟开始。
-        # timestamp+1min <= 决策时刻 才是已收盘bar；不依赖未核实的标签语义猜测。
-        working = working[
-            working["timestamp"] + pd.Timedelta(minutes=1)
-            <= pd.Timestamp(decision_at).tz_convert(CN)
-        ]
+        working = working.loc[completed_minute_mask(working, decision_at)]
 
+    requested_codes: list[str] = []
     updated: list[str] = []
     missing: list[str] = []
+    failed: list[str] = []
     future_codes: list[str] = []
     per_stock: list[dict[str, object]] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         code = str(row.get("code", "")).strip().zfill(6)
+        if code in skipped_codes:
+            # C04：预算外未请求——预算决策而非供应商失败。快扫价不刷新，
+            # 且必须显式关闭该股本轮执行资格（决策层按该标记拒绝）。
+            row["minute_refresh_skipped"] = True
+            row["minute_refresh_skip_reason"] = "not_requested_due_to_budget"
+            per_stock.append({
+                "code": code, "status": "not_requested_due_to_budget", "requested": False,
+            })
+            continue
+        requested_codes.append(code)
         stock_minutes = working[working["code"] == code] if not working.empty else working
         if stock_minutes.empty:
             if decision_at is not None and not minutes[
@@ -265,10 +424,23 @@ def _refresh_candidate_prices(
         row["price"] = round(float(latest["close"]), 4)
         row["price_source"] = "candidate_minutes_last_close"
         row["price_observed_at"] = stamp.isoformat()
+        row.pop("minute_refresh_skipped", None)
+        row.pop("minute_refresh_skip_reason", None)
         updated.append(code)
+        # C03：执行RR按刷新价独立重算，与计划参考RR（buy_high口径）分离。
+        entry_rr, rr_reason = compute_execution_fee_adjusted_rr(
+            entry_price=row["price"],
+            protect=_first_number(row.get("protect"), row.get("protection_price")),
+            target_1_low=_first_number(row.get("sell1_low"), row.get("target_1_low")),
+        )
+        row["execution_fee_adjusted_rr"] = entry_rr
+        row["execution_fee_adjusted_rr_reason"] = None if entry_rr is not None else rr_reason
+        row["execution_fee_adjusted_rr_as_of"] = stamp.isoformat()
         per_stock.append({
             "code": code, "price": row["price"], "price_observed_at": stamp.isoformat(),
             "source": "candidate_minutes_last_close",
+            "execution_fee_adjusted_rr": entry_rr,
+            "execution_fee_adjusted_rr_reason": rr_reason if entry_rr is None else None,
         })
 
     if updated:
@@ -278,10 +450,18 @@ def _refresh_candidate_prices(
             if isinstance(row, dict) and row.get("price_observed_at")
         )
         payload["observed_at"] = refreshed_stamp.isoformat()
+    # C04：对账三元组——候选总数 = 请求数 + 预算外未请求数；
+    # 请求内再分刷新成功/无完成bar/供应商失败，预算外不计入供应商失败。
     payload["execution_price_refresh"] = {
         "status": "refreshed" if updated else "no_usable_prices",
+        "candidate_total": len(requested_codes) + len(skipped_codes),
+        "requested_count": len(requested_codes),
+        "success_count": len(updated),
+        "not_requested_count": len(skipped_codes),
+        "not_requested_codes": sorted(skipped_codes),
         "updated_codes": updated,
         "missing_codes": missing,
+        "failed_codes": failed,
         "future_bar_codes": future_codes,
         "per_stock": per_stock,
         "source": str(minute_path.resolve()),
@@ -292,17 +472,23 @@ def _refresh_candidate_prices(
 
 def _collect_candidate_minutes(
     *, handoff_path: Path, candidate_path: Path, run_dir: Path, now: datetime,
+    data_root: Path | None = None, trade_date: str | None = None,
 ) -> dict[str, object]:
     """Attach same-round minute evidence only for post-screening candidates.
 
     The full-market scan remains complete.  This bounded follow-up only changes
     the execution evidence scope, so absent or failed minute data still closes
     execution in the decision layer.
+
+    C04：预算内请求优先覆盖正式研究对象（扫描位次）与历史冻结对象
+    （即使跌出前三）；超出预算的候选标记 not_requested_due_to_budget，
+    对账字段（requested/success/not_requested）与候选总数对齐。
     """
     local_now = now.astimezone(CN)
     if not time(9, 30) <= local_now.time() < time(15, 0):
         return {"status": "not_requested", "reason": "outside_trading_session"}
-    codes = _candidate_codes(candidate_path)
+    priority_codes = _frozen_plan_codes(data_root, trade_date, before_run=run_dir)
+    codes, budget_skipped = _candidate_requests(candidate_path, priority_codes=priority_codes)
     if not codes:
         return {"status": "not_requested", "reason": "no_screened_candidates"}
 
@@ -320,7 +506,34 @@ def _collect_candidate_minutes(
     audit = {**audit, "scope": "screened_candidates", "requested_codes": codes}
     _save(run_dir / "candidate_minutes_audit.json", audit)
     if not minute_path.is_file() or not audit.get("codes_with_data"):
-        return {**audit, "status": "failed"}
+        # 请求整体失败：请求对象记request_failed，预算外对象仍是预算决策，
+        # 两者都必须显式关闭执行资格，不能把预算外算作供应商失败。
+        failure_refresh = _refresh_candidate_prices(
+            candidate_path, minute_path, decision_at=local_now,
+            budget_skipped=budget_skipped,
+        ) if minute_path.is_file() else None
+        if failure_refresh is None:
+            # 无parquet可读：直接在候选payload上打预算外关闭标记并保存。
+            try:
+                payload = json.loads(candidate_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                payload = None
+            skipped_codes = sorted(
+                str(item.get("code", "")).zfill(6) for item in budget_skipped)
+            if isinstance(payload, dict) and isinstance(payload.get("candidates"), list):
+                for row in payload["candidates"]:
+                    if not isinstance(row, dict):
+                        continue
+                    if str(row.get("code", "")).zfill(6) in set(skipped_codes):
+                        row["minute_refresh_skipped"] = True
+                        row["minute_refresh_skip_reason"] = "not_requested_due_to_budget"
+                _save(candidate_path, payload)
+            failure_refresh = {
+                "status": "request_failed", "requested_codes": codes,
+                "not_requested_codes": skipped_codes,
+            }
+        return {**audit, "status": "failed", "price_refresh": failure_refresh,
+                "not_requested_due_to_budget": budget_skipped}
 
     handoff = json.loads(handoff_path.read_text(encoding="utf-8"))
     source_audit = Path(str(handoff["data_audit_path"]))
@@ -343,13 +556,15 @@ def _collect_candidate_minutes(
     handoff["minute_evidence_scope"] = "screened_candidates"
     _save(handoff_path, handoff)
     price_refresh = _refresh_candidate_prices(
-        candidate_path, minute_path, decision_at=datetime.now(CN)
+        candidate_path, minute_path, decision_at=local_now,
+        budget_skipped=budget_skipped,
     )
     return {
         **audit,
         "status": "collected",
         "path": str(minute_path),
         "price_refresh": price_refresh,
+        "not_requested_due_to_budget": budget_skipped,
     }
 
 
@@ -411,7 +626,9 @@ def run_pipeline(run_dir: Path, report_path: Path, *, data_root: Path | None = N
             step = "candidate_minutes"
             try:
                 minute_outcome = _collect_candidate_minutes(
-                    handoff_path=handoff, candidate_path=candidates, run_dir=run_dir, now=datetime.now(CN)
+                    handoff_path=handoff, candidate_path=candidates, run_dir=run_dir,
+                    now=datetime.now(CN), data_root=data_root,
+                    trade_date=started.date().isoformat(),
                 )
             except Exception as exc:  # noqa: BLE001 - preserve a deliverable failure result.
                 minute_outcome = {"status": "failed", "error": str(exc)}
@@ -431,9 +648,10 @@ def run_pipeline(run_dir: Path, report_path: Path, *, data_root: Path | None = N
 
             # 候选分钟阶段结果随决策一起进入正文，阶段失败或未请求不可静默消失。
             decision["candidate_minutes"] = result["steps"].get("candidate_minutes")
+            from marketbase.next_session_review import calendar_days, review_from_handoff
             published_at = datetime.now(CN)
             plan_bundle = freeze_plan_bundle(
-                decision, slot=effective_slot, published_at=published_at, source_path=decision_path
+                decision, slot=effective_slot, published_at=published_at, source_path=decision_path, trading_calendar=calendar_days(data_root)
             )
             plan_path = run_dir / "plan.json"
             _save(plan_path, plan_bundle)
@@ -442,20 +660,24 @@ def run_pipeline(run_dir: Path, report_path: Path, *, data_root: Path | None = N
             result.update(plan_path=str(plan_path), plan_status=plan_bundle["plan_status"])
 
             review_sources = {
+                # C06：1130复核需覆盖早盘0945与补跑1015——9/22早盘1015补跑的
+                # 长江通信曾因只有0945来源而未进入午间跟踪。
                 "1015": ("0945",),
-                "1130": ("0945",),
-                "1345": ("1130", "0945"),
-                "1430": ("1130", "0945"),
-                "1530": ("1130", "0945"),
+                "1130": ("1015", "0945"),
+                "1345": ("1130", "1015", "0945"),
+                "1430": ("1130", "1015", "0945"),
+                "1530": ("1130", "1015", "0945"),
             }
             if effective_slot in review_sources:
                 trade_date = str(decision.get("trade_date") or started.date().isoformat())
-                prior_paths = _find_prior_plans(
+                # C06：加载同日全部已发布bundle（含1015补跑），按plan_id保留
+                # 首次发布版本；同阶段多版本不覆盖首次价格。
+                prior_bundles = _load_prior_plan_bundles(
                     data_root, trade_date, before_run=run_dir,
                     source_slots=review_sources[effective_slot],
                 )
-                if prior_paths:
-                    prior_bundles = [json.loads(path.read_text(encoding="utf-8")) for path in prior_paths]
+                prior_paths = [Path(str(b.get("source_path"))) for b in prior_bundles]
+                if prior_bundles:
                     # 历史复核分钟证据：本轮handoff分钟之外，合并同日此前各轮已保存的
                     # 候选分钟文件；不覆盖current_minutes，只补充收盘轮缺失的证据。
                     review_minutes, minute_sources = _load_same_day_review_minutes(
@@ -468,13 +690,23 @@ def run_pipeline(run_dir: Path, report_path: Path, *, data_root: Path | None = N
                     )
                     if backfill_audit.get("collected_codes"):
                         minute_sources = [*minute_sources, str((run_dir / "review_backfill_minutes.parquet").resolve())]
-                    reviews = [
-                        review
-                        for bundle in prior_bundles
-                        for review in review_frozen_plans(
-                            bundle, decision, review_minutes, reviewed_at=published_at
+                    reviews = []
+                    for bundle in prior_bundles:
+                        source_decision_path = Path(str(bundle["source_path"])).with_name("decision.json")
+                        try:
+                            source_decision = json.loads(source_decision_path.read_text(encoding="utf-8"))
+                        except (OSError, json.JSONDecodeError):
+                            source_decision = {}
+                        source_fields = {
+                            f"source_{field}": source_decision.get(field)
+                            for field in ("execution_status", "decision_at", "observed_at", "snapshot_age_seconds")
+                        }
+                        reviews.extend(
+                            {**review, **source_fields}
+                            for review in review_frozen_plans(
+                                bundle, decision, review_minutes, reviewed_at=published_at
+                            )
                         )
-                    ]
                     # 找到计划文件但内部无冻结对象时，明确无对象可复核，
                     # 不能与逐只复核完成混为同一个 reviewed 状态。
                     has_frozen = any(bundle.get("plans") for bundle in prior_bundles)
@@ -491,6 +723,12 @@ def run_pipeline(run_dir: Path, report_path: Path, *, data_root: Path | None = N
                     decision["prior_plan_slot"] = review_sources[effective_slot][0]
                     decision["prior_plan_review_status"] = "missing"
                     decision["prior_plan_reviews"] = []
+            try:
+                decision["next_session_review"] = review_from_handoff(data_root, datetime.now(CN), fixed, decision)
+            except Exception as exc:
+                decision["next_session_review"] = {"status": "failed", "error": str(exc), "reviews": []}
+            _save(run_dir / "next_session_review.json", decision["next_session_review"])
+            decision["strategy_version"] = "9.0.0"
             _save(decision_path, decision)
             body = format_decision_result(decision)
             decision_path.with_name("decision_结果正文.md").write_text(body, encoding="utf-8")
@@ -513,7 +751,8 @@ def run_pipeline(run_dir: Path, report_path: Path, *, data_root: Path | None = N
         if log.exists():
             body += "\n日志末尾：\n```text\n" + log.read_text(encoding="utf-8", errors="replace")[-3000:] + "\n```\n"
     result["completed_at"] = datetime.now(CN).isoformat()
-    body += f"\n\n实际运行开始：{result['started_at']}；结束：{result['completed_at']}。\n"
+    body += (f"\n\n实际运行开始：{result['started_at']}；结束：{result['completed_at']}。\n"
+             f"固定运行目录：{run_dir}\n")
     (run_dir / "result.md").write_text(body, encoding="utf-8")
     try:
         report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -522,13 +761,16 @@ def run_pipeline(run_dir: Path, report_path: Path, *, data_root: Path | None = N
         result["report_status"] = "written"
     except OSError as exc:
         result.update(report_status="failed", report_error=str(exc))
-    # 正文成功写出并已通过stdout完整发布时记录交付回执；
-    # 两者任一缺失时保持pending，不把文件生成当作用户已收到正文。
+    # C11：终端stdout+本地文件只证明"已写出"，不能冒充聊天已送达。
+    # 聊天送达须由实际交付层凭可核验消息回执记录（关联run_id）；
+    # 本层无回执时保持unconfirmed，不自行宣称已送达。
     _save(run_dir / "result.json", result)
     print("结果正文开始\n" + body + "\n结果正文结束")
     if result.get("report_status") == "written" and result.get("status") in {"report_ready", "non_trading_day"}:
-        result["delivery_status"] = "body_published"
-        result["delivered_at"] = datetime.now(CN).isoformat()
+        result["delivery_status"] = "stdout_emitted"
+        result["delivery_channel"] = "local_stdout"
+        result["emitted_at"] = datetime.now(CN).isoformat()
+        result["chat_delivery"] = "unconfirmed"
         _save(run_dir / "result.json", result)
     return result
 

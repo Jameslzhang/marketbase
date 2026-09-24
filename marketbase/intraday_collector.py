@@ -25,6 +25,7 @@ import pandas as pd
 
 from marketbase.live_workflow import fetch_tencent_minute_rows
 from marketbase.minute_collector import parse_minute_rows
+from marketbase.minute_time import BAR_LABEL_SEMANTICS, BAR_LABEL_VERSION
 from marketbase.pipeline.progress import _render_bar, _write_progress_line
 
 logger = logging.getLogger(__name__)
@@ -32,8 +33,17 @@ logger = logging.getLogger(__name__)
 # 产出列定义
 _MINUTE_OUTPUT_COLUMNS = [
     "code", "timestamp", "open", "high", "low", "close", "volume", "amount",
-    "cum_volume", "cum_amount", "source", "fetched_at",
+    "cum_volume", "cum_amount", "source", "volume_unit", "fetched_at",
+    "bar_label_semantics", "bar_label_version",
 ]
+# 腾讯分钟约定：volume=手、amount=元（生产实测2026-09-22/23；与daily.py换算一致）。
+_TENCENT_VOLUME_UNIT = "hand"
+# C02 分钟标签语义合同（全链路唯一口径，2026-09-22/23生产实测验证）：
+# 腾讯标签N代表[N-1min, N)区间的收盘bar（即"结束标签"）：
+#   bar_start = timestamp - 1min, bar_end = timestamp；
+#   完成条件 = bar_end <= 当前时刻；当日完整网格 = start+1min .. end_time。
+# 采集覆盖(_generate_trading_minutes)、执行刷新(_refresh_candidate_prices)、
+# 分钟确认(build_minute_evidence)均以本合同为准。
 
 # 默认采集参数
 _DEFAULT_BATCH_SIZE = 30
@@ -295,6 +305,9 @@ def _to_ohlcv(
             "cum_volume": curr["volume"],
             "cum_amount": curr["amount"],
             "source": "tencent_minute",
+            "volume_unit": _TENCENT_VOLUME_UNIT,
+            "bar_label_semantics": BAR_LABEL_SEMANTICS,
+            "bar_label_version": BAR_LABEL_VERSION,
             "fetched_at": fetched_at,
         })
 
@@ -331,36 +344,24 @@ def _audit_intraday_minutes(
         if obs_h >= 15:
             end_h, end_m = 15, 0
         elif obs_h < 9 or (obs_h == 9 and obs_m < 30):
-            end_h, end_m = 15, 0
+            end_h, end_m = 9, 30
         else:
             end_h, end_m = obs_h, obs_m
     else:
         end_h, end_m = 15, 0
     end_time = f"{end_h:02d}:{end_m:02d}"
 
-    # 根据 session_phase 和 start_time 计算预期分钟数
-    if session_phase == "post_close":
-        total_minutes = 240  # 全天交易分钟数
-    elif start_time == "09:30":
-        # 上午 120 分钟 + 下午从 13:00 到 end_time 的分钟数
-        morning = 120
-        afternoon_start = 13 * 60
-        afternoon_end = end_h * 60 + end_m
-        if afternoon_end >= afternoon_start:
-            afternoon = afternoon_end - afternoon_start
+    # 分母和缺失检测使用同一网格，09:45不能预先要求整上午120根。
+    expected_times = _generate_trading_minutes(target_date, start_time, end_time)
+    total_minutes = len(expected_times)
+    if not df.empty:
+        stamps = pd.to_datetime(df["timestamp"], errors="coerce")
+        if stamps.dt.tz is None:
+            stamps = stamps.dt.tz_localize("Asia/Shanghai")
         else:
-            afternoon = 0
-        total_minutes = morning + afternoon
-    else:
-        # 从 start_time 到 end_time 的总分钟数（排除午休）
-        total_minutes = (end_h * 60 + end_m) - (start_h * 60 + start_m)
-        if start_h < 12:
-            lunch_start = 11 * 60 + 30
-            lunch_end = 13 * 60
-            if total_minutes > 0:
-                overlap = min(end_h * 60 + end_m, lunch_end) - max(start_h * 60 + start_m, lunch_start)
-                if overlap > 0:
-                    total_minutes -= overlap
+            stamps = stamps.dt.tz_convert("Asia/Shanghai")
+        df = df.loc[stamps.isin(expected_times)].drop_duplicates(["code", "timestamp"])
+        df = df.assign(_audit_time=stamps.loc[df.index].dt.strftime("%H:%M"))
 
     audit: dict[str, object] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -368,6 +369,8 @@ def _audit_intraday_minutes(
         "start_time": start_time,
         "end_time": end_time,
         "session_phase": session_phase,
+        "bar_label_semantics": BAR_LABEL_SEMANTICS,
+        "bar_label_version": BAR_LABEL_VERSION,
         "expected_minutes": total_minutes,
         "total_stocks": total_stocks,
         "success": success_count,
@@ -400,24 +403,19 @@ def _audit_intraday_minutes(
     else:
         parsed_times = parsed_times.tz_convert(china_tz)
     present_times = set(parsed_times)
-    expected_times = _generate_trading_minutes(target_date, start_time, end_time)
     missing = sorted(set(expected_times) - present_times)
     audit["missing_minute_count"] = len(missing)
     audit["missing_periods"] = _group_missing_periods(missing, target_date)[:20]
 
     # 时间连续性断点
-    if len(unique_times) > 1:
-        times = pd.to_datetime(unique_times)
-        gaps = times[1:] - times[:-1]
-        breaks = pd.Series(gaps[gaps > pd.Timedelta(2, "min")])
-        audit["continuity_break_count"] = len(breaks)
-        audit["continuity_breaks"] = [
-            {"after": str(times[i]), "gap_minutes": round(g.total_seconds() / 60, 1)}
-            for i, g in breaks.items()
-        ][:20]
-    else:
-        audit["continuity_break_count"] = 0
-        audit["continuity_breaks"] = []
+    # 按交易网格定位缺口，正常午休不算断点，after必须是断点前的真实标签。
+    breaks = []
+    for previous, current in zip(parsed_times[:-1], parsed_times[1:]):
+        missing_between = sum(previous < stamp < current for stamp in expected_times)
+        if missing_between > 1:
+            breaks.append({"after": str(previous), "gap_minutes": round((current - previous).total_seconds() / 60, 1)})
+    audit["continuity_break_count"] = len(breaks)
+    audit["continuity_breaks"] = breaks[:20]
 
     # 收集所有股票代码（包括空和无数据的）
     all_codes_set = set(df["code"].unique()) if not df.empty else set()
@@ -457,10 +455,10 @@ def _audit_intraday_minutes(
     # market_minute_coverage: 对于预期范围内的每一分钟，统计有多少股票有数据
     market_minute_coverage: dict[str, int] = {}
     if "timestamp" in df.columns and not df.empty:
-        df_time = df["timestamp"].astype(str)
+        counts = df.groupby("_audit_time")["code"].nunique()
         for et in expected_times:
             time_key = et.strftime("%H:%M")
-            count = df_time.str.contains(time_key).sum()
+            count = counts.get(time_key, 0)
             market_minute_coverage[time_key] = int(count)
     audit["market_minute_coverage"] = market_minute_coverage
 
@@ -495,12 +493,19 @@ def _generate_trading_minutes(
     start_time: str,
     end_time: str,
 ) -> list[pd.Timestamp]:
-    """生成交易时段内的所有分钟（排除午休 11:30-13:00）."""
+    """生成交易时段内的所有分钟标签（排除午休 11:30-13:00）.
+
+    本采集器输出采用结束标签：每根标签代表"从上一分钟到该分钟"的bar。
+    09:30开盘的第一根bar标签是09:31，
+    11:30收盘前最后一根标签是11:30。因此期望网格为 start+1min .. end。
+    start=09:30/end=11:30 时恰为 09:31..11:30 共120根，与实际采集一致，
+    消除"120/120覆盖却报缺09:30"的口径冲突（D18）。
+    """
     start_h, start_m = map(int, start_time.split(":"))
     end_h, end_m = map(int, end_time.split(":"))
 
     tz = timezone(timedelta(hours=8))
-    start_ts = pd.Timestamp(f"{target_date}T{start_time}:00", tz=tz)
+    start_ts = pd.Timestamp(f"{target_date}T{start_time}:00", tz=tz) + pd.Timedelta(1, "min")
     end_ts = pd.Timestamp(f"{target_date}T{end_time}:00", tz=tz)
 
     lunch_start = pd.Timestamp(f"{target_date}T11:30:00", tz=tz)
@@ -508,10 +513,10 @@ def _generate_trading_minutes(
 
     minutes = []
     current = start_ts
-    # Minute bars are labelled by their opening minute.  The market closes at
-    # 15:00, so the final valid 1-minute bar is 14:59; end_time is exclusive.
-    while current < end_ts:
-        if not (lunch_start <= current < lunch_end):
+    # 存在的标签：上午含11:30（11:29→11:30的bar），午后首个标签是13:01
+    # （12:59→13:00之间无交易，13:00标签不存在）。
+    while current <= end_ts:
+        if not (lunch_start < current <= lunch_end):
             minutes.append(current)
         current += pd.Timedelta(1, "min")
     return minutes

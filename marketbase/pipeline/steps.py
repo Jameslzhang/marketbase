@@ -229,6 +229,31 @@ def _run_volume_ratio(
 
 # ── 交易可执行性标注 ─────────────────────────────────────────────────
 
+def _load_security_master_checked(sm_path: Path, emit: Callable[[str], None]) -> pd.DataFrame | None:
+    """C08：读取主数据并校验质量；过期/半写/脏文件不视为可用。
+
+    返回可用DataFrame或None；None时调用方按缺失处理（不阻断主流程）。
+    """
+    from marketbase.security_master import validate_security_master
+
+    if not sm_path.is_file():
+        return None
+    try:
+        sm_df = pd.read_csv(sm_path, dtype=str, keep_default_na=False)
+    except Exception as exc:  # noqa: BLE001 - 损坏文件按缺失处理
+        emit(f"listed_days: security_master.csv 读取失败，按缺失处理: {_neutral_text(str(exc) or type(exc).__name__)}")
+        return None
+    if sm_df.empty:
+        emit("listed_days: security_master.csv 为空文件，按缺失处理")
+        return None
+    problems = validate_security_master(sm_df)
+    if problems:
+        emit("listed_days: security_master.csv 质量校验未通过（" + "; ".join(problems)
+             + "），按缺失处理；请盘前/盘后运行 refresh-master 重建")
+        return None
+    return sm_df
+
+
 def _run_tradability(
     frame: pd.DataFrame,
     root: Path,
@@ -237,7 +262,18 @@ def _run_tradability(
     """Enrich snapshot with tradability fields (ST, board, limit status, listing days)."""
     try:
         sm_path = root / "cache" / "security_master.csv"
-        sm_df = pd.read_csv(sm_path, dtype=str, keep_default_na=False) if sm_path.is_file() else None
+        if not sm_path.is_file():
+            # D10：证券主数据缺失会让listed_days全市场为空，盘中自动补一次
+            # （仅缺文件时触发；有界补救——一次请求、明确超时，失败留审计不重试）。
+            try:
+                from marketbase.security_master import collect_security_master
+
+                collect_security_master(sm_path)
+                emit("listed_days: security_master.csv 缺失，已自动刷新证券主数据")
+            except Exception as master_exc:  # noqa: BLE001 - 主数据失败不阻断主流程
+                emit(f"listed_days: security_master.csv 缺失且自动刷新失败: "
+                     f"{_neutral_text(str(master_exc) or type(master_exc).__name__)}")
+        sm_df = _load_security_master_checked(sm_path, emit)
         if sm_df is None:
             emit("listed_days: security_master.csv not found, run `python local_workflow.py refresh-master` to generate")
         frame = enrich_tradability(frame, security_master_df=sm_df)
@@ -245,7 +281,19 @@ def _run_tradability(
         suspended_count = int(cast(pd.Series, frame["is_suspended"]).sum()) if "is_suspended" in frame.columns else 0
         limit_up_count = int(cast(pd.Series, frame["is_limit_up"]).sum()) if "is_limit_up" in frame.columns else 0
         limit_down_count = int(cast(pd.Series, frame["is_limit_down"]).sum()) if "is_limit_down" in frame.columns else 0
-        emit(f"交易可执行性标注: ST={st_count} 停牌={suspended_count} 涨停={limit_up_count} 跌停={limit_down_count}")
+        # C08：listed_days真实覆盖必须进审计，覆盖率0%不能被静默当成成功。
+        listed_days_count = (
+            int(cast(pd.Series, frame["listed_days"]).notna().sum())
+            if "listed_days" in frame.columns else 0
+        )
+        emit(f"交易可执行性标注: ST={st_count} 停牌={suspended_count} 涨停={limit_up_count} 跌停={limit_down_count} "
+             f"listed_days覆盖={listed_days_count}/{len(frame)}")
+        frame.attrs["tradability_audit"] = {
+            "security_master_available": sm_df is not None,
+            "listed_days_covered": listed_days_count,
+            "listed_days_total": len(frame),
+            "listed_days_coverage": round(listed_days_count / len(frame), 4) if len(frame) else 0.0,
+        }
     except Exception as exc:
         emit(f"交易可执行性标注失败: {_neutral_text(str(exc) or type(exc).__name__)}")
     return frame
@@ -302,6 +350,10 @@ def _run_audit_and_classification(
         audit_phase=phase,
     )
     market_audit["bse_audit"] = result.audit.get("bse_audit", {})
+    # C08：证券主数据覆盖进审计（0%覆盖不得冒充成功）。
+    tradability_audit = frame.attrs.get("tradability_audit")
+    if isinstance(tradability_audit, dict):
+        market_audit["tradability_audit"] = dict(tradability_audit)
 
     existing_map = _existing_map(root, configured.get("existing_map"))
     supply_chain_path = _supply_chain_path(root, configured.get("supply_chain_path"))

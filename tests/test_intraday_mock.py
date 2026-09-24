@@ -24,21 +24,23 @@ from marketbase.intraday_collector import _generate_trading_minutes, _audit_intr
 
 
 def test_minute_audit_treats_naive_collector_timestamps_as_china_time():
+    # 收盘标签语义（D18）：标签N的bar在N:00收盘；观测09:49时完整网格
+    # 为09:31..09:49（09:30集合竞价bar不属于分钟序列）。
     frame = pd.DataFrame(
         {
-            "code": ["600000"] * 17,
-            "timestamp": [f"2026-09-18T09:{minute:02d}:00" for minute in range(31, 48)],
-            "volume": [100.0] * 17,
+            "code": ["600000"] * 19,
+            "timestamp": [f"2026-09-18T09:{minute:02d}:00" for minute in range(31, 50)],
+            "volume": [100.0] * 19,
         }
     )
 
     audit = _audit_intraday_minutes(
         frame, "2026-09-18", "09:30", 1, 1, 0, 0, [], ["600000"],
-        observed_at=datetime(2026, 9, 18, 9, 48, tzinfo=timezone(timedelta(hours=8))),
+        observed_at=datetime(2026, 9, 18, 9, 49, tzinfo=timezone(timedelta(hours=8))),
         session_phase="candidate_only",
     )
 
-    assert audit["missing_periods"] == ["09:30-09:30"]
+    assert audit["missing_periods"] == []
     assert audit["market_minute_coverage"]["09:45"] == 1
 
 
@@ -488,9 +490,12 @@ class TestSessionPhase:
 
 
 def test_minute_audit_uses_the_standard_240_bar_session_boundary():
+    # 收盘标签语义（D18实测）：09:30开盘bar标签09:31，15:00收盘bar标签15:00。
+    # full_day=09:31..11:30(120)+13:01..15:00(120)=240；下午=13:01..15:00=120。
     full_day = _generate_trading_minutes("2026-08-04", "09:30", "15:00")
     afternoon = _generate_trading_minutes("2026-08-04", "13:00", "15:00")
 
     assert len(full_day) == 240
     assert len(afternoon) == 120
-    assert full_day[-1].strftime("%H:%M") == "14:59"
+    assert full_day[0].strftime("%H:%M") == "09:31"
+    assert full_day[-1].strftime("%H:%M") == "15:00"
